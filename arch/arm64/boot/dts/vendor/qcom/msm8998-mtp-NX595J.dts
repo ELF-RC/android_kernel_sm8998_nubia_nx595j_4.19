@@ -9,3 +9,7 @@
 / {
 	model = "Nubia NX595J (MSM8998 v1)";
 };
+
+&ufsphy1 {
+	lanes-per-direction = <1>;
+};
