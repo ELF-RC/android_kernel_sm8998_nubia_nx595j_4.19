@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2016-2018, The Linux Foundation. All rights reserved. */
+
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+/ {
+	compatible = "qcom,msm8998-mtp", "qcom,msm8998", "qcom,mtp";
+	qcom,board-id = <8 0>;
+};
+
+&pm8998_gpios {
+	/* GPIO13 supplies the codec reference clock. */
+	pm8998_gpio_13: audio-ref-clk {
+		pins = "gpio13";
+		function = "func2";
+		power-source = <0>;
+		bias-disable;
+		drive-push-pull;
+		input-disable;
+		output-enable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+};

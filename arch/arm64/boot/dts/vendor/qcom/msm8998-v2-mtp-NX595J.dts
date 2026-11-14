@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2016-2017, The Linux Foundation. All rights reserved. */
+
+/dts-v1/;
+
+#include "msm8998-v2.dtsi"
+#include "msm8998-nubia-nx595j.dtsi"
+
+/ {
+	model = "Nubia NX595J (MSM8998 v2)";
+};

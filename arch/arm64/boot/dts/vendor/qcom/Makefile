@@ -274,6 +274,10 @@ dtb-$(CONFIG_ARCH_KHAJE) += khaje-idp.dtb \
 		khaje-atp.dtb
 endif
 
+dtb-$(CONFIG_ARCH_MSM8998) += msm8998-mtp-NX595J.dtb \
+		msm8998-v2-mtp-NX595J.dtb \
+		msm8998-v2.1-mtp-NX595J.dtb
+
 ifeq ($(CONFIG_BUILD_ARM64_DT_OVERLAY),y)
         dtbo-$(CONFIG_ARCH_SDM660) += \
                 sdm660-mtp-external-codec-overlay.dtbo \
