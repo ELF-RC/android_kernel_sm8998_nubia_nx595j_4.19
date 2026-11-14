@@ -8,6 +8,12 @@
 	qcom,board-id = <8 0>;
 };
 
+&uartblsp2dm1 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart_console_active>;
+};
+
 &pm8998_gpios {
 	/* GPIO13 supplies the codec reference clock. */
 	pm8998_gpio_13: audio-ref-clk {
