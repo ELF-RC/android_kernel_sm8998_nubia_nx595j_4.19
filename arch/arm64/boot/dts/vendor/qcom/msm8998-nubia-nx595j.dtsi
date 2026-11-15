@@ -12,6 +12,7 @@
 #include "msm8998-nubia-nx595j-finger.dtsi"
 #include "msm8998-nubia-nx595j-camera.dtsi"
 #include "msm8998-nubia-nx595j-sensors.dtsi"
+#include "msm8998-nubia-nx595j-audio.dtsi"
 
 / {
 	compatible = "qcom,msm8998-mtp", "qcom,msm8998", "qcom,mtp";
