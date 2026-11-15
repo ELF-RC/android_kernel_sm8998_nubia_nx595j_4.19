@@ -5821,6 +5821,7 @@ static inline void ufshcd_hba_stop(struct ufs_hba *hba, bool can_sleep)
 static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
 	int retry;
+	int ret;
 
 	/*
 	 * msleep of 1 and 5 used in this function might result in msleep(20),
@@ -5835,7 +5836,9 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* UniPro link is disabled at this point */
 	ufshcd_set_link_off(hba);
 
-	ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	if (ret)
+		return ret;
 
 	/* start controller initialization sequence */
 	ufshcd_hba_start(hba);
@@ -5868,7 +5871,11 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
-	ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	if (ret) {
+		ufshcd_disable_intr(hba, UFSHCD_UIC_MASK);
+		return ret;
+	}
 
 	return 0;
 }

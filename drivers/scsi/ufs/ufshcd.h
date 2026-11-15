@@ -1466,7 +1466,7 @@ static inline int ufshcd_vops_hce_enable_notify(struct ufs_hba *hba,
 						bool status)
 {
 	if (hba->var && hba->var->vops && hba->var->vops->hce_enable_notify)
-		hba->var->vops->hce_enable_notify(hba, status);
+		return hba->var->vops->hce_enable_notify(hba, status);
 	return 0;
 }
 static inline int ufshcd_vops_link_startup_notify(struct ufs_hba *hba,
