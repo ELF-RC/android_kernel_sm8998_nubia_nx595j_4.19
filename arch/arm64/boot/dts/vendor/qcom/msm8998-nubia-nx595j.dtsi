@@ -4,6 +4,7 @@
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include "msm8998-nubia-nx595j-usb.dtsi"
 #include "msm8998-nubia-nx595j-charging.dtsi"
+#include "msm8998-nubia-nx595j-display.dtsi"
 
 / {
 	compatible = "qcom,msm8998-mtp", "qcom,msm8998", "qcom,mtp";
