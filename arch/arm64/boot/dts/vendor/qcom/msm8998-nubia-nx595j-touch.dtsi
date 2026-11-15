@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2014-2018, The Linux Foundation. All rights reserved. */
+
+/*
+ * NX595J touch panel wiring, following
+ * arch/arm/boot/dts/qcom/nubia/NX595J/tp.dtsi in
+ * android_kernel_sm8998_nubia_nx595j at
+ * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
+ */
+
+&tlmm {
+	synaptics_int_active: synaptics_int_active {
+		pins = "gpio125";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+
+	synaptics_int_suspend: synaptics_int_suspend {
+		pins = "gpio125";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-down;
+	};
+
+	synaptics_reset_active: synaptics_reset_active {
+		pins = "gpio89";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+
+	synaptics_reset_suspend: synaptics_reset_suspend {
+		pins = "gpio89";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-down;
+	};
+};
+
+&i2c_5 {
+	status = "okay";
+
+	synaptics_dsx@20 {
+		status = "okay";
+		compatible = "synaptics,dsx-i2c";
+		reg = <0x20>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <125 0x2008>;
+		vdd_lcd-supply = <&pm8998_l14>;
+		vdd_ana-supply = <&pm8998_l28>;
+		vcc_i2c-supply = <&pm8998_l6>;
+		synaptics,tp-recovery-enable = <1>;
+		synaptics,lcd-reg-name = "vdd_lcd";
+		synaptics,pwr-reg-name = "vdd_ana";
+		synaptics,bus-reg-name = "vcc_i2c";
+		synaptics,irq-gpio = <&tlmm 125 0x2008>;
+		synaptics,irq-on-state = <0>;
+		synaptics,irq-flags = <0x2008>; /* IRQF_ONESHOT | IRQF_TRIGGER_LOW */
+		synaptics,power-delay-ms = <20>;
+		synaptics,reset-gpio = <&tlmm 89 0x0>;
+		synaptics,reset-on-state = <0>;
+		synaptics,reset-active-ms = <20>;
+		synaptics,reset-delay-ms = <20>;
+		synaptics,button_test_flag = <0>;
+		synaptics,factory_up_cap = <3100>;
+		synaptics,factory_low_cap = <1500>;
+		synaptics,ub-i2c-addr = <0x20>;
+		pinctrl-names = "synaptics_pin_active", "synaptics_pin_suspend";
+		pinctrl-0 = <&synaptics_int_active &synaptics_reset_active>;
+		pinctrl-1 = <&synaptics_int_suspend &synaptics_reset_suspend>;
+	};
+};
+
+&rpm_bus {
+	rpm-regulator-ldoa28 {
+		status = "okay";
+		pm8998_l28: regulator-l28 {
+			regulator-min-microvolt = <2856000>;
+			regulator-max-microvolt = <2856000>;
+			status = "okay";
+		};
+	};
+};
