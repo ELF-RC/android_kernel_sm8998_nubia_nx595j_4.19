@@ -402,7 +402,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 	switch (status) {
 	case PRE_CHANGE:
 		ufs_qcom_force_mem_config(hba);
-		ufs_qcom_power_up_sequence(hba);
+		err = ufs_qcom_power_up_sequence(hba);
+		if (err)
+			break;
 		/*
 		 * The PHY PLL output is the source of tx/rx lane symbol
 		 * clocks, hence, enable the lane clocks only after PHY
@@ -2237,7 +2239,11 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	err = ufs_qcom_parse_reg_info(host, "qcom,vddp-ref-clk",
 				      &host->vddp_ref_clk);
 
-	phy_init(host->generic_phy);
+	err = phy_init(host->generic_phy);
+	if (err) {
+		dev_err(dev, "%s: PHY init failed %d\n", __func__, err);
+		goto out_unregister_bus_no_phy;
+	}
 
 	if (host->vddp_ref_clk) {
 		err = ufs_qcom_enable_vreg(dev, host->vddp_ref_clk);
@@ -2299,6 +2305,13 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	goto out;
 
+out_unregister_bus_no_phy:
+	/*
+	 * The PHY was never initialized, so skipping phy_exit() keeps the
+	 * PHY core init_count balanced for a later probe attempt.
+	 */
+	msm_bus_scale_unregister_client(host->bus_vote.client_handle);
+	goto out_variant_clear;
 out_set_load_vccq_parent:
 	if (host->vccq_parent)
 		ufs_qcom_config_vreg(hba->dev, host->vccq_parent, false);
