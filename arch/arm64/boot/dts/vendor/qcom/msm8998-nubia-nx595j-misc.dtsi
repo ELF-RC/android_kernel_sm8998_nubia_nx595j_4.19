@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2014-2018, The Linux Foundation. All rights reserved. */
+
+/*
+ * NX595J misc board overrides, following
+ * arch/arm/boot/dts/qcom/nubia/NX595J/others.dtsi in
+ * android_kernel_sm8998_nubia_nx595j at
+ * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
+ */
+
+&firmware {
+	android {
+		compatible = "android,firmware";
+		fstab {
+			compatible = "android,fstab";
+			vendor {
+				compatible = "android,vendor";
+				dev = "/dev/block/platform/soc/1da4000.ufshc/by-name/vendor";
+				type = "ext4";
+				mnt_flags = "ro,barrier=1,discard";
+				fsmgr_flags = "wait";
+				status = "ok";
+			};
+			system {
+				compatible = "android,vendor";
+				dev = "/dev/block/platform/soc/1da4000.ufshc/by-name/system";
+				type = "ext4";
+				mnt_flags = "ro,barrier=1,discard";
+				fsmgr_flags = "wait";
+				status = "ok";
+			};
+		};
+	};
+};
+
+&tspp {
+	status = "disabled";
+};
+
+&smb138x_tadc {
+	skin_temp@1 {
+		reg = <1>;
+		qcom,rbias = <27000>;
+		qcom,rtherm-at-25degc = <68000>;
+		qcom,beta-coefficient = <4150>;
+	};
+};
+
+/* The reference board drives the WCD reset from GPIO 63. */
+&cdc_reset_active {
+	pins = "gpio63";
+	function = "gpio";
+	drive-strength = <16>;
+	bias-pull-down;
+	output-high;
+};
+
+&cdc_reset_sleep {
+	pins = "gpio63";
+	function = "gpio";
+	drive-strength = <16>;
+	bias-disable;
+	output-low;
+};
