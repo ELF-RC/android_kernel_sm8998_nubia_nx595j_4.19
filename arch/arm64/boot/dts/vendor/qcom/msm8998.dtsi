@@ -3482,6 +3482,9 @@
 	 * zone. A board that describes this monitor must list ADC_VPH_PWR in
 	 * its own io-channels, which the driver checks against the child count.
 	 */
+	io-channels = <&pm8998_vadc ADC_VPH_PWR>;
+	io-channel-names = "vph_pwr";
+
 	vph_pwr {
 		reg = <ADC_VPH_PWR>;
 		qcom,kernel-client;
