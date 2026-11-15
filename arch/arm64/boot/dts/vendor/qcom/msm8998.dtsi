@@ -611,7 +611,7 @@
 		compatible = "qcom,mpm-gpio-msm8998", "qcom,mpm-gpio";
 		interrupt-controller;
 		interrupt-parent = <&intc>;
-		#interrupt-cells = <3>;
+		#interrupt-cells = <2>;
 	};
 
 	timer {
