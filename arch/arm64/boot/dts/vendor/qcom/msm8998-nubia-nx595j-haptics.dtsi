@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2014-2018, The Linux Foundation. All rights reserved. */
+
+/*
+ * NX595J haptics board wiring, following
+ * arch/arm/boot/dts/qcom/nubia/NX595J/haptics.dtsi in
+ * android_kernel_sm8998_nubia_nx595j at
+ * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
+ */
+
+&i2c_7 {
+	status = "okay";
+	ti@5a {
+		compatible = "ti,drv2605";
+		reg = <0x5a>;
+		pinctrl-names = "active", "suspend";
+		pinctrl-0 = <&drv2605_power_active>;
+		pinctrl-1 = <&drv2605_power_suspend>;
+		enable-gpios = <&tlmm 95 0x0>;
+	};
+};
+
+&tlmm {
+	drv2605_power_active: drv2605_power_active {
+		pins = "gpio95";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-up;
+		output-high;
+	};
+
+	drv2605_power_suspend: drv2605_power_suspend {
+		pins = "gpio95";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-down;
+		output-low;
+	};
+};
