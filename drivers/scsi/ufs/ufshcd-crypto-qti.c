@@ -64,6 +64,14 @@ void ufshcd_crypto_qti_enable(struct ufs_hba *hba)
 		pr_err("%s: Error enabling crypto, err %d\n",
 				__func__, err);
 		ufshcd_crypto_qti_disable(hba);
+		/*
+		 * Keep crypto off after the ICE engine failed to enable.
+		 * ufshcd_crypto_enable_spec() would set UFSHCD_CAP_CRYPTO
+		 * and reprogram the keyslots as if the engine were up,
+		 * which corrupts later encrypted I/O.
+		 */
+		hba->quirks |= UFSHCD_QUIRK_BROKEN_CRYPTO;
+		return;
 	}
 
 	ufshcd_crypto_enable_spec(hba);
