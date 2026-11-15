@@ -9,6 +9,7 @@
 #include "msm8998-nubia-nx595j-touch.dtsi"
 #include "msm8998-nubia-nx595j-haptics.dtsi"
 #include "msm8998-nubia-nx595j-leds.dtsi"
+#include "msm8998-nubia-nx595j-finger.dtsi"
 
 / {
 	compatible = "qcom,msm8998-mtp", "qcom,msm8998", "qcom,mtp";

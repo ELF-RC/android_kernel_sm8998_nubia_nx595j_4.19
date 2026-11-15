@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2014-2018, The Linux Foundation. All rights reserved. */
+
+/*
+ * NX595J fingerprint board wiring, following
+ * arch/arm/boot/dts/qcom/nubia/NX595J/finger.dtsi in
+ * android_kernel_sm8998_nubia_nx595j at
+ * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
+ *
+ * The goodix,fingerprint driver is not present in this tree yet, so
+ * the device stays unbound until the driver is ported. The reference
+ * tree also removes the qbt1000 node.
+ */
+
+&soc {
+	goodix_fp {
+		status = "ok";
+		reg = <0>;
+		compatible = "goodix,fingerprint";
+		spi-max-frequency = <4800000>;
+		pinctrl-names = "gf_fp_active", "gf_fp_suspend";
+		pinctrl-0 = <&goodix_pwr_vdd_active &goodix_reset_active &goodix_irq_active>;
+		pinctrl-1 = <&goodix_pwr_vdd_sleep &goodix_reset_sleep &goodix_irq_sleep>;
+		goodix,gpio_reset = <&tlmm 85 0>;
+		goodix,gpio_irq = <&tlmm 121 0>;
+		goodix,gpio_pwr_vdd = <&tlmm 79 0>;
+		goodix,gpio_pwr_vddio = <&tlmm 40 0>;
+		clock-names = "iface_clk", "core_clk";
+		clocks = <&clock_gcc GCC_BLSP2_AHB_CLK>, <&clock_gcc GCC_BLSP2_QUP6_SPI_APPS_CLK>;
+	};
+
+	/delete-node/ qcom,qbt1000;
+};
+
+&tlmm {
+	goodix_pwr_vdd_active: goodix_pwr_vdd_active {
+		pins = "gpio79";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+
+	goodix_pwr_vdd_sleep: goodix_pwr_vdd_sleep {
+		pins = "gpio79";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+
+	goodix_reset_active: goodix_reset_active {
+		pins = "gpio85";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+
+	goodix_reset_sleep: goodix_reset_sleep {
+		pins = "gpio85";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+
+	goodix_irq_active: goodix_irq_active {
+		pins = "gpio121";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	goodix_irq_sleep: goodix_irq_sleep {
+		pins = "gpio121";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-disable;
+	};
+};
