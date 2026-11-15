@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2014-2018, The Linux Foundation. All rights reserved. */
+
+/*
+ * NX595J LED board overrides, following
+ * arch/arm/boot/dts/qcom/nubia/NX595J/leds.dtsi in
+ * android_kernel_sm8998_nubia_nx595j at
+ * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
+ *
+ * The reference qpnp-pwm LPG nodes and the lpg mode, ramp, grade and
+ * breathing properties are not copied because this tree drives the
+ * RGB LEDs through the qti-tri-led driver, which has no consumers
+ * for them. The trigger policy below still applies to the target
+ * tri-led children.
+ */
+
+&pmi8998_lsid1 {
+	qcom,leds@d000 {
+		red_led: red {
+			/delete-property/ linux,default-trigger;
+		};
+
+		green_led: green {
+			/delete-property/ linux,default-trigger;
+		};
+
+		blue_led: blue {
+			linux,default-trigger = "none";
+		};
+	};
+};
+
+&pmi8998_wled {
+	/*
+	 * The reference tree finally enables strings 0, 1 and 2 through
+	 * qcom,led-strings-list = [00 01 02], overriding the mtp value.
+	 * Select the same strings with the target driver's 0b0111 mask.
+	 */
+	qcom,string-cfg = <7>;
+};
