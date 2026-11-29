@@ -665,6 +665,7 @@ static int btfm_slim_remove(struct slim_device *slim)
 	struct btfmslim *btfm_slim = slim->dev.platform_data;
 
 	BTFMSLIM_DBG("");
+	bt_unregister_slimdev(&slim->dev);
 	mutex_destroy(&btfm_slim->io_lock);
 	mutex_destroy(&btfm_slim->xfer_lock);
 	snd_soc_unregister_component(&slim->dev);

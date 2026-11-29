@@ -13,6 +13,7 @@
 #include "msm8998-nubia-nx595j-camera.dtsi"
 #include "msm8998-nubia-nx595j-sensors.dtsi"
 #include "msm8998-nubia-nx595j-audio.dtsi"
+#include "msm8998-nubia-nx595j-bluetooth.dtsi"
 #include "msm8998-nubia-nx595j-nfc.dtsi"
 
 / {

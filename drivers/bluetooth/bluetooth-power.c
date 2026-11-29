@@ -12,6 +12,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/rfkill.h>
 #include <linux/gpio.h>
@@ -83,9 +84,9 @@ enum power_src_pos {
 };
 
 static int bt_power_src_status[BT_POWER_SRC_SIZE];
+static DEFINE_MUTEX(bt_power_lock);
 static struct bluetooth_power_platform_data *bt_power_pdata;
 static struct platform_device *btpdev;
-static bool previous;
 static int pwr_state;
 struct class *bt_class;
 static int bt_major;
@@ -99,7 +100,7 @@ static int bt_vreg_init(struct bt_power_vreg_data *vreg)
 	BT_PWR_DBG("vreg_get for : %s", vreg->name);
 
 	/* Get the regulator handle */
-	vreg->reg = regulator_get(dev, vreg->name);
+	vreg->reg = devm_regulator_get(dev, vreg->name);
 	if (IS_ERR(vreg->reg)) {
 		rc = PTR_ERR(vreg->reg);
 		vreg->reg = NULL;
@@ -132,7 +133,7 @@ static int bt_vreg_enable(struct bt_power_vreg_data *vreg)
 			}
 		}
 
-		if (vreg->load_uA >= 0) {
+		if (vreg->load_uA != U32_MAX) {
 			rc = regulator_set_load(vreg->reg,
 					vreg->load_uA);
 			if (rc < 0) {
@@ -174,7 +175,7 @@ static int bt_vreg_unvote(struct bt_power_vreg_data *vreg)
 				goto out;
 			}
 		}
-		if (vreg->load_uA >= 0) {
+		if (vreg->load_uA != U32_MAX) {
 			rc = regulator_set_load(vreg->reg, 0);
 			if (rc < 0) {
 				BT_PWR_ERR("vreg_set_mode(%s) failed rc=%d\n",
@@ -673,16 +674,19 @@ out:
 
 static int bluetooth_toggle_radio(void *data, bool blocked)
 {
-	int ret = 0;
-	int (*power_control)(int enable);
+	struct bluetooth_power_platform_data *pdata = data;
+	int ret = -ENODEV;
 
-	power_control =
-		((struct bluetooth_power_platform_data *)data)->bt_power_setup;
+	mutex_lock(&bt_power_lock);
+	if (btpdev) {
+		ret = 0;
+		if (pwr_state != !blocked)
+			ret = pdata->bt_power_setup(!blocked);
+		if (!ret)
+			pwr_state = !blocked;
+	}
+	mutex_unlock(&bt_power_lock);
 
-	if (previous != blocked)
-		ret = (*power_control)(!blocked);
-	if (!ret)
-		previous = blocked;
 	return ret;
 }
 
@@ -723,8 +727,7 @@ static int bluetooth_power_rfkill_probe(struct platform_device *pdev)
 	int ret;
 
 	rfkill = rfkill_alloc("bt_power", &pdev->dev, RFKILL_TYPE_BLUETOOTH,
-			      &bluetooth_power_rfkill_ops,
-			      pdev->dev.platform_data);
+			      &bluetooth_power_rfkill_ops, bt_power_pdata);
 
 	if (!rfkill) {
 		dev_err(&pdev->dev, "rfkill allocate failed\n");
@@ -738,11 +741,11 @@ static int bluetooth_power_rfkill_probe(struct platform_device *pdev)
 
 	/* force Bluetooth off during init to allow for user control */
 	rfkill_init_sw_state(rfkill, 1);
-	previous = true;
 
 	ret = rfkill_register(rfkill);
 	if (ret) {
 		dev_err(&pdev->dev, "rfkill register failed=%d\n", ret);
+		device_remove_file(&pdev->dev, &dev_attr_extldo);
 		rfkill_destroy(rfkill);
 		return ret;
 	}
@@ -763,6 +766,7 @@ static void bluetooth_power_rfkill_remove(struct platform_device *pdev)
 		rfkill_unregister(rfkill);
 	rfkill_destroy(rfkill);
 	platform_set_drvdata(pdev, NULL);
+	device_remove_file(&pdev->dev, &dev_attr_extldo);
 }
 
 #define MAX_PROP_SIZE 32
@@ -774,12 +778,15 @@ static int bt_dt_parse_vreg_info(struct device *dev,
 	char prop_name[MAX_PROP_SIZE];
 	struct bt_power_vreg_data *vreg;
 	struct device_node *np = dev->of_node;
+	struct device_node *supply;
 
 	BT_PWR_DBG("vreg dev tree parse for %s", vreg_name);
 
 	*vreg_data = NULL;
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", vreg_name);
-	if (of_parse_phandle(np, prop_name, 0)) {
+	supply = of_parse_phandle(np, prop_name, 0);
+	if (supply) {
+		of_node_put(supply);
 		vreg = devm_kzalloc(dev, sizeof(*vreg), GFP_KERNEL);
 		if (!vreg) {
 			BT_PWR_ERR("No memory for vreg: %s", vreg_name);
@@ -807,7 +814,7 @@ static int bt_dt_parse_vreg_info(struct device *dev,
 		ret = of_property_read_u32(np, prop_name, &vreg->load_uA);
 		if (ret < 0) {
 			BT_PWR_DBG("%s property is not valid\n", prop_name);
-			vreg->load_uA = -1;
+			vreg->load_uA = U32_MAX;
 			ret = 0;
 		}
 
@@ -833,16 +840,13 @@ static int bt_dt_parse_clk_info(struct device *dev,
 	BT_PWR_DBG("");
 
 	*clk_data = NULL;
-	if (of_parse_phandle(np, "clocks", 0)) {
+	if (of_find_property(np, "clocks", NULL)) {
 		clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
 		if (!clk) {
 			BT_PWR_ERR("No memory for clocks");
 			ret = -ENOMEM;
 			goto err;
 		}
-
-		/* Allocated 20 bytes size buffer for clock name string */
-		clk->name = devm_kzalloc(dev, 20, GFP_KERNEL);
 
 		/* Parse clock name from node */
 		ret = of_property_read_string_index(np, "clock-names", 0,
@@ -982,8 +986,22 @@ err:
 
 static int bt_power_probe(struct platform_device *pdev)
 {
-	int ret = 0;
+	struct bluetooth_power_platform_data *pdata;
+	int ret;
 	int itr;
+
+	pdata = devm_kzalloc(&pdev->dev, sizeof(*pdata), GFP_KERNEL);
+	if (!pdata)
+		return -ENOMEM;
+
+	/* Reserve the singleton. Publish btpdev only once it is usable. */
+	mutex_lock(&bt_power_lock);
+	if (bt_power_pdata) {
+		mutex_unlock(&bt_power_lock);
+		return -EBUSY;
+	}
+	bt_power_pdata = pdata;
+	mutex_unlock(&bt_power_lock);
 
 	/* Fill whole array with -2 i.e NOT_AVAILABLE state by default
 	 * for any GPIO or Reg handle.
@@ -994,47 +1012,36 @@ static int bt_power_probe(struct platform_device *pdev)
 
 	dev_dbg(&pdev->dev, "%s\n", __func__);
 
-	bt_power_pdata =
-		kzalloc(sizeof(struct bluetooth_power_platform_data),
-			GFP_KERNEL);
-
-	if (!bt_power_pdata) {
-		BT_PWR_ERR("Failed to allocate memory");
-		return -ENOMEM;
-	}
-
 	if (pdev->dev.of_node) {
 		ret = bt_power_populate_dt_pinfo(pdev);
 		if (ret < 0) {
 			BT_PWR_ERR("Failed to populate device tree info");
-			goto free_pdata;
+			goto clear_pdata;
 		}
-		pdev->dev.platform_data = bt_power_pdata;
 	} else if (pdev->dev.platform_data) {
-		/* Optional data set to default if not provided */
-		if (!((struct bluetooth_power_platform_data *)
-			(pdev->dev.platform_data))->bt_power_setup)
-			((struct bluetooth_power_platform_data *)
-				(pdev->dev.platform_data))->bt_power_setup =
-						bluetooth_power;
-
-		memcpy(bt_power_pdata, pdev->dev.platform_data,
-			sizeof(struct bluetooth_power_platform_data));
-		pwr_state = 0;
+		memcpy(pdata, pdev->dev.platform_data, sizeof(*pdata));
+		if (!pdata->bt_power_setup)
+			pdata->bt_power_setup = bluetooth_power;
 	} else {
 		BT_PWR_ERR("Failed to get platform data");
-		goto free_pdata;
+		ret = -EINVAL;
+		goto clear_pdata;
 	}
 
-	if (bluetooth_power_rfkill_probe(pdev) < 0)
-		goto free_pdata;
+	ret = bluetooth_power_rfkill_probe(pdev);
+	if (ret < 0)
+		goto clear_pdata;
 
+	mutex_lock(&bt_power_lock);
 	btpdev = pdev;
+	mutex_unlock(&bt_power_lock);
 
 	return 0;
 
-free_pdata:
-	kfree(bt_power_pdata);
+clear_pdata:
+	mutex_lock(&bt_power_lock);
+	bt_power_pdata = NULL;
+	mutex_unlock(&bt_power_lock);
 	return ret;
 }
 
@@ -1042,34 +1049,55 @@ static int bt_power_remove(struct platform_device *pdev)
 {
 	dev_dbg(&pdev->dev, "%s\n", __func__);
 
+	mutex_lock(&bt_power_lock);
+	if (pwr_state)
+		bt_power_pdata->bt_power_setup(0);
+	btpdev = NULL;
+	pwr_state = 0;
+	WRITE_ONCE(soc_id, 0);
+	mutex_unlock(&bt_power_lock);
+
 	bluetooth_power_rfkill_remove(pdev);
 
-	if (bt_power_pdata->bt_chip_pwd->reg)
-		regulator_put(bt_power_pdata->bt_chip_pwd->reg);
-
-	kfree(bt_power_pdata);
+	mutex_lock(&bt_power_lock);
+	bt_power_pdata = NULL;
+	mutex_unlock(&bt_power_lock);
 
 	return 0;
 }
 
 int bt_register_slimdev(struct device *dev)
 {
-	BT_PWR_DBG("");
-	if (!bt_power_pdata || (dev == NULL)) {
-		BT_PWR_ERR("Failed to allocate memory");
+	int ret = 0;
+
+	if (!dev)
 		return -EINVAL;
-	}
-	bt_power_pdata->slim_dev = dev;
-	return 0;
+
+	mutex_lock(&bt_power_lock);
+	if (btpdev)
+		bt_power_pdata->slim_dev = dev;
+	else
+		ret = -EPROBE_DEFER;
+	mutex_unlock(&bt_power_lock);
+
+	return ret;
+}
+
+void bt_unregister_slimdev(struct device *dev)
+{
+	mutex_lock(&bt_power_lock);
+	if (btpdev && bt_power_pdata->slim_dev == dev)
+		bt_power_pdata->slim_dev = NULL;
+	mutex_unlock(&bt_power_lock);
 }
 
 int get_chipset_version(void)
 {
 	BT_PWR_DBG("");
-	return soc_id;
+	return READ_ONCE(soc_id);
 }
 
-int bt_disable_asd(void)
+static int bt_disable_asd(void)
 {
 	int rc = 0;
 	if (bt_power_pdata->bt_vdd_asd) {
@@ -1117,12 +1145,19 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	int ret = 0, pwr_cntrl = 0;
 	int chipset_version = 0;
 
+	mutex_lock(&bt_power_lock);
+	if (!btpdev) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
 	switch (cmd) {
 	case BT_CMD_SLIM_TEST:
 #if defined CONFIG_BT_SLIM_QCA6390 || defined CONFIG_BTFM_SLIM_WCN3990
 		if (!bt_power_pdata->slim_dev) {
 			BT_PWR_ERR("slim_dev is null\n");
-			return -EINVAL;
+			ret = -EINVAL;
+			break;
 		}
 		ret = btfm_slim_hw_init(
 			bt_power_pdata->slim_dev->platform_data
@@ -1146,7 +1181,7 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		chipset_version = (int)arg;
 		BT_PWR_ERR("unified Current SOC Version : %x", chipset_version);
 		if (chipset_version) {
-			soc_id = chipset_version;
+			WRITE_ONCE(soc_id, chipset_version);
 			if (soc_id == QCA_HSP_SOC_ID_0100 ||
 				soc_id == QCA_HSP_SOC_ID_0110 ||
 				soc_id == QCA_HSP_SOC_ID_0200 ||
@@ -1156,7 +1191,7 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			}
 		} else {
 			BT_PWR_ERR("got invalid soc version");
-			soc_id = 0;
+			WRITE_ONCE(soc_id, 0);
 		}
 		break;
 	case BT_CMD_CHECK_SW_CTRL:
@@ -1182,7 +1217,7 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			}
 		} else {
 			BT_PWR_ERR("bt_gpio_sw_ctrl not configured");
-			return -EINVAL;
+			ret = -EINVAL;
 		}
 		break;
 	case BT_CMD_GETVAL_POWER_SRCS:
@@ -1218,8 +1253,11 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
 	}
+
+unlock:
+	mutex_unlock(&bt_power_lock);
 	return ret;
 }
 
@@ -1233,44 +1271,56 @@ static struct platform_driver bt_power_driver = {
 };
 
 static const struct file_operations bt_dev_fops = {
+	.owner = THIS_MODULE,
 	.unlocked_ioctl = bt_ioctl,
 	.compat_ioctl = bt_ioctl,
 };
 
 static int __init bluetooth_power_init(void)
 {
+	struct device *dev;
 	int ret;
 
 	ret = platform_driver_register(&bt_power_driver);
+	if (ret)
+		return ret;
 
 	bt_major = register_chrdev(0, "bt", &bt_dev_fops);
 	if (bt_major < 0) {
 		BT_PWR_ERR("failed to allocate char dev\n");
-		goto chrdev_unreg;
+		ret = bt_major;
+		goto driver_unreg;
 	}
 
 	bt_class = class_create(THIS_MODULE, "bt-dev");
 	if (IS_ERR(bt_class)) {
-		BT_PWR_ERR("coudn't create class");
+		BT_PWR_ERR("couldn't create class");
+		ret = PTR_ERR(bt_class);
 		goto chrdev_unreg;
 	}
 
-
-	if (device_create(bt_class, NULL, MKDEV(bt_major, 0),
-		NULL, "btpower") == NULL) {
+	dev = device_create(bt_class, NULL, MKDEV(bt_major, 0), NULL, "btpower");
+	if (IS_ERR(dev)) {
 		BT_PWR_ERR("failed to allocate char dev\n");
-		goto chrdev_unreg;
+		ret = PTR_ERR(dev);
+		goto class_destroy;
 	}
 	return 0;
 
+class_destroy:
+	class_destroy(bt_class);
 chrdev_unreg:
 	unregister_chrdev(bt_major, "bt");
-	class_destroy(bt_class);
+driver_unreg:
+	platform_driver_unregister(&bt_power_driver);
 	return ret;
 }
 
 static void __exit bluetooth_power_exit(void)
 {
+	device_destroy(bt_class, MKDEV(bt_major, 0));
+	class_destroy(bt_class);
+	unregister_chrdev(bt_major, "bt");
 	platform_driver_unregister(&bt_power_driver);
 }
 
