@@ -308,8 +308,9 @@ struct synaptics_rmi4_f01_device_status {
  * @hw_if: pointer to hardware interface data
  * @rmi4_mod_info: device information
  * @board_prop_dir: /sys/board_properties directory for virtual key map file
- * @pwr_reg: pointer to regulator for power control
- * @bus_reg: pointer to regulator for bus pullup control
+ * @supplies: regulators in power-up order
+ * @num_supplies: number of regulators acquired
+ * @num_supplies_enabled: number of regulators powered on
  * @rmi4_reset_mutex: mutex for software reset
  * @rmi4_report_mutex: mutex for input event reporting
  * @rmi4_io_ctrl_mutex: mutex for communication interface I/O
@@ -368,6 +369,7 @@ struct synaptics_rmi4_f01_device_status {
  */
 struct synaptics_rmi4_data {
 	bool initialized;
+	bool removing;
 	struct platform_device *pdev;
 	struct input_dev *input_dev;
 	struct input_dev *stylus_dev;
@@ -377,25 +379,23 @@ struct synaptics_rmi4_data {
 	struct synaptics_rmi4_fn_desc rmi_fd;
 	struct synaptics_rmi4_f01_device_status status;
 	struct kobject *board_prop_dir;
-	struct regulator *pwr_reg;
-	struct regulator *bus_reg;
+	struct regulator *supplies[3];
+	unsigned int num_supplies;
+	unsigned int num_supplies_enabled;
 	struct mutex rmi4_reset_mutex;
 	struct mutex rmi4_report_mutex;
 	struct mutex rmi4_io_ctrl_mutex;
 	struct mutex rmi4_exp_init_mutex;
 	struct mutex rmi4_irq_enable_mutex;
+	struct mutex pm_mutex;
 	struct delayed_work rb_work;
 	struct workqueue_struct *rb_workqueue;
 	struct work_struct rmi4_probe_work;
-	struct workqueue_struct *rmi4_probe_wq;
-	struct completion drm_init_done;
 	struct pinctrl *ts_pinctrl;
 	struct pinctrl_state *pinctrl_state_active;
 	struct pinctrl_state *pinctrl_state_suspend;
 	struct pinctrl_state *pinctrl_state_release;
 	struct notifier_block fb_notifier;
-	struct work_struct reset_work;
-	struct workqueue_struct *reset_workqueue;
 #ifdef CONFIG_HAS_EARLYSUSPEND
 	struct early_suspend early_suspend;
 #endif
@@ -426,8 +426,6 @@ struct synaptics_rmi4_data {
 	int force_min;
 	int force_max;
 	int set_wakeup_gesture;
-	int avdd_status;
-	int vdd_status;
 	bool flash_prog_mode;
 	bool irq_enabled;
 	bool fingers_on_2d;

@@ -7,7 +7,9 @@ pass the coordinates to the rest of the system.
 
 Required properties:
 
- - compatible		           : should be "synaptics,dsx-i2c".
+ - compatible		           : "synaptics,dsx-i2c", or
+				     "nubia,nx595j-touchscreen", "synaptics,dsx-i2c"
+				     for the independently powered NX595J controller.
  - reg			               : i2c slave address of the device.
  - interrupt-parent	           : parent of interrupt.
  - synaptics,irq-gpio	       : irq gpio.
@@ -31,6 +33,16 @@ Optional property:
  - clock-names			: Clock names used for secure touch. They are: "iface_clk", "core_clk"
  - clocks			: Defined if 'clock-names' DT property is defined. These clocks
 				  are associated with the underlying I2C bus.
+
+Additional requirements for "nubia,nx595j-touchscreen":
+ - interrupts: The controller attention interrupt, with its trigger type.
+ - synaptics,lcd-reg-name: Name of the third supply, "vdd_lcd" on NX595J.
+ - vdd_lcd-supply: Phandle to the LCD interface I/O supply.
+ - pinctrl-names: "pmx_ts_active" and "pmx_ts_suspend".
+
+The NX595J DT sets the voltage constraints for all three supplies. The
+controller powers up the analog supply, LCD interface supply and I2C
+pull-up supply in that order before deasserting reset.
 
 Example:
 	i2c@78b7000 {

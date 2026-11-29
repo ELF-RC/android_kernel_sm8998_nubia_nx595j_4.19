@@ -58,6 +58,7 @@ struct synaptics_dsx_button_map {
  * @x_flip: x flip flag
  * @y_flip: y flip flag
  * @swap_axes: swap axes flag
+ * @is_nx595j: use the NX595J power sequence and input device name
  * @irq_gpio: attention interrupt GPIO
  * @irq_on_state: attention interrupt active state
  * @power_gpio: power switch GPIO
@@ -79,6 +80,7 @@ struct synaptics_dsx_button_map {
  * @addr_delay_us: delay time after sending address word
  * @pwr_reg_name: pointer to name of regulator for power control
  * @bus_reg_name: pointer to name of regulator for bus pullup control
+ * @lcd_reg_name: pointer to name of regulator for the LCD interface
  * @cap_button_map: pointer to 0D button map
  * @vir_button_map: pointer to virtual button map
  */
@@ -86,6 +88,7 @@ struct synaptics_dsx_board_data {
 	bool x_flip;
 	bool y_flip;
 	bool swap_axes;
+	bool is_nx595j;
 	int irq_gpio;
 	int irq_on_state;
 	int power_gpio;
@@ -107,6 +110,7 @@ struct synaptics_dsx_board_data {
 	unsigned int addr_delay_us;
 	const char *pwr_reg_name;
 	const char *bus_reg_name;
+	const char *lcd_reg_name;
 	struct synaptics_dsx_button_map *cap_button_map;
 	struct synaptics_dsx_button_map *vir_button_map;
 };

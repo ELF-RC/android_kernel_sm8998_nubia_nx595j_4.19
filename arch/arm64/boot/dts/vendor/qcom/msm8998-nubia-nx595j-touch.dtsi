@@ -8,6 +8,9 @@
  * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
  */
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
 &tlmm {
 	synaptics_int_active: synaptics_int_active {
 		pins = "gpio125";
@@ -43,10 +46,10 @@
 
 	synaptics_dsx@20 {
 		status = "okay";
-		compatible = "synaptics,dsx-i2c";
+		compatible = "nubia,nx595j-touchscreen", "synaptics,dsx-i2c";
 		reg = <0x20>;
 		interrupt-parent = <&tlmm>;
-		interrupts = <125 0x2008>;
+		interrupts = <125 IRQ_TYPE_LEVEL_LOW>;
 		vdd_lcd-supply = <&pm8998_l14>;
 		vdd_ana-supply = <&pm8998_l28>;
 		vcc_i2c-supply = <&pm8998_l6>;
@@ -54,9 +57,8 @@
 		synaptics,lcd-reg-name = "vdd_lcd";
 		synaptics,pwr-reg-name = "vdd_ana";
 		synaptics,bus-reg-name = "vcc_i2c";
-		synaptics,irq-gpio = <&tlmm 125 0x2008>;
+		synaptics,irq-gpio = <&tlmm 125 GPIO_ACTIVE_LOW>;
 		synaptics,irq-on-state = <0>;
-		synaptics,irq-flags = <0x2008>; /* IRQF_ONESHOT | IRQF_TRIGGER_LOW */
 		synaptics,power-delay-ms = <20>;
 		synaptics,reset-gpio = <&tlmm 89 0x0>;
 		synaptics,reset-on-state = <0>;
@@ -66,7 +68,7 @@
 		synaptics,factory_up_cap = <3100>;
 		synaptics,factory_low_cap = <1500>;
 		synaptics,ub-i2c-addr = <0x20>;
-		pinctrl-names = "synaptics_pin_active", "synaptics_pin_suspend";
+		pinctrl-names = "pmx_ts_active", "pmx_ts_suspend";
 		pinctrl-0 = <&synaptics_int_active &synaptics_reset_active>;
 		pinctrl-1 = <&synaptics_int_suspend &synaptics_reset_suspend>;
 	};
