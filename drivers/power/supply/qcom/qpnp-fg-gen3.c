@@ -156,8 +156,6 @@
 #define KI_COEFF_SOC_LEVELS		3
 #define BATT_THERM_NUM_COEFFS		3
 
-static struct fg_irq_info fg_irqs[FG_GEN3_IRQ_MAX];
-
 /* DT parameters for FG device */
 struct fg_dt_props {
 	bool	force_load_profile;
@@ -811,7 +809,10 @@ static int fg_get_batt_profile(struct fg_dev *fg)
 	const char *data;
 	int rc, len;
 
-	batt_node = of_find_node_by_name(node, "qcom,battery-data");
+	batt_node = of_parse_phandle(node, "qcom,battery-data", 0);
+	if (!batt_node)
+		batt_node = of_find_node_by_name(of_node_get(node),
+						"qcom,battery-data");
 	if (!batt_node) {
 		pr_err("Batterydata not available\n");
 		return -ENXIO;
@@ -819,6 +820,7 @@ static int fg_get_batt_profile(struct fg_dev *fg)
 
 	profile_node = of_batterydata_get_best_profile(batt_node,
 				fg->batt_id_ohms / 1000, NULL);
+	of_node_put(batt_node);
 	if (IS_ERR(profile_node))
 		return PTR_ERR(profile_node);
 
@@ -4679,7 +4681,7 @@ static irqreturn_t fg_dummy_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static struct fg_irq_info fg_irqs[FG_GEN3_IRQ_MAX] = {
+static const struct fg_irq_info fg_irqs[FG_GEN3_IRQ_MAX] = {
 	/* BATT_SOC irqs */
 	[MSOC_FULL_IRQ] = {
 		.name		= "msoc-full",
@@ -4962,6 +4964,7 @@ static int fg_parse_dt(struct fg_gen3_chip *chip)
 	}
 
 	fg->pmic_rev_id = get_revid_data(revid_node);
+	of_node_put(revid_node);
 	if (IS_ERR_OR_NULL(fg->pmic_rev_id)) {
 		pr_err("Unable to get pmic_revid rc=%ld\n",
 			PTR_ERR(fg->pmic_rev_id));
@@ -5013,6 +5016,7 @@ static int fg_parse_dt(struct fg_gen3_chip *chip)
 		if (rc < 0) {
 			dev_err(fg->dev, "reg not specified in node %s, rc=%d\n",
 				child->full_name, rc);
+			of_node_put(child);
 			return rc;
 		}
 
@@ -5020,6 +5024,7 @@ static int fg_parse_dt(struct fg_gen3_chip *chip)
 		if (rc < 0) {
 			dev_err(fg->dev, "Couldn't read subtype for base %d, rc=%d\n",
 				base, rc);
+			of_node_put(child);
 			return rc;
 		}
 
@@ -5036,6 +5041,7 @@ static int fg_parse_dt(struct fg_gen3_chip *chip)
 		default:
 			dev_err(fg->dev, "Invalid peripheral subtype 0x%x\n",
 				subtype);
+			of_node_put(child);
 			return -ENXIO;
 		}
 	}
@@ -5381,9 +5387,6 @@ static void fg_cleanup(struct fg_gen3_chip *chip)
 	if (fg->batt_miss_irq_en_votable)
 		destroy_votable(fg->batt_miss_irq_en_votable);
 
-	if (chip->batt_id_chan)
-		iio_channel_release(chip->batt_id_chan);
-
 	dev_set_drvdata(fg->dev, NULL);
 }
 
@@ -5401,7 +5404,9 @@ static int fg_gen3_probe(struct platform_device *pdev)
 	fg = &chip->fg;
 	fg->dev = &pdev->dev;
 	fg->debug_mask = &fg_gen3_debug_mask;
-	fg->irqs = fg_irqs;
+	fg->irqs = devm_kmemdup(fg->dev, fg_irqs, sizeof(fg_irqs), GFP_KERNEL);
+	if (!fg->irqs)
+		return -ENOMEM;
 	fg->charge_status = -EINVAL;
 	fg->prev_charge_status = -EINVAL;
 	fg->online_status = -EINVAL;
@@ -5413,7 +5418,7 @@ static int fg_gen3_probe(struct platform_device *pdev)
 		return -ENXIO;
 	}
 
-	chip->batt_id_chan = iio_channel_get(fg->dev, "rradc_batt_id");
+	chip->batt_id_chan = devm_iio_channel_get(fg->dev, "rradc_batt_id");
 	if (IS_ERR(chip->batt_id_chan)) {
 		if (PTR_ERR(chip->batt_id_chan) != -EPROBE_DEFER)
 			pr_err("batt_id_chan unavailable %ld\n",
@@ -5426,8 +5431,8 @@ static int fg_gen3_probe(struct platform_device *pdev)
 	rc = of_property_match_string(fg->dev->of_node,
 				"io-channel-names", "rradc_die_temp");
 	if (rc >= 0) {
-		chip->die_temp_chan = iio_channel_get(fg->dev,
-						"rradc_die_temp");
+		chip->die_temp_chan = devm_iio_channel_get(fg->dev,
+							 "rradc_die_temp");
 		if (IS_ERR(chip->die_temp_chan)) {
 			if (PTR_ERR(chip->die_temp_chan) != -EPROBE_DEFER)
 				pr_err("rradc_die_temp unavailable %ld\n",
@@ -5439,9 +5444,47 @@ static int fg_gen3_probe(struct platform_device *pdev)
 	}
 
 	chip->pl_disable_votable = find_votable("PL_DISABLE");
-	if (chip->pl_disable_votable == NULL) {
-		rc = -EPROBE_DEFER;
-		goto exit;
+	if (!chip->pl_disable_votable)
+		return -EPROBE_DEFER;
+
+	rc = fg_parse_dt(chip);
+	if (rc < 0) {
+		dev_err(fg->dev, "Error in reading DT parameters, rc:%d\n",
+			rc);
+		return rc;
+	}
+
+	if (chip->dt.use_esr_sw && !alarmtimer_get_rtcdev())
+		return -EPROBE_DEFER;
+
+	/* Initialize all work and alarms before any path can call fg_cleanup(). */
+	mutex_init(&fg->bus_lock);
+	mutex_init(&fg->sram_rw_lock);
+	mutex_init(&fg->charge_full_lock);
+	mutex_init(&chip->cyc_ctr.lock);
+	mutex_init(&chip->cl.lock);
+	mutex_init(&chip->ttf.lock);
+	mutex_init(&fg->qnovo_esr_ctrl_lock);
+	spin_lock_init(&fg->suspend_lock);
+	spin_lock_init(&fg->awake_lock);
+	init_completion(&fg->soc_update);
+	init_completion(&fg->soc_ready);
+	INIT_DELAYED_WORK(&fg->profile_load_work, profile_load_work);
+	INIT_DELAYED_WORK(&chip->pl_enable_work, pl_enable_work);
+	INIT_WORK(&fg->status_change_work, status_change_work);
+	INIT_WORK(&fg->esr_sw_work, fg_esr_sw_work);
+	INIT_DELAYED_WORK(&chip->ttf_work, ttf_work);
+	INIT_DELAYED_WORK(&fg->sram_dump_work, sram_dump_work);
+	INIT_WORK(&fg->esr_filter_work, esr_filter_work);
+	alarm_init(&fg->esr_filter_alarm, ALARM_BOOTTIME,
+			fg_esr_filter_alarm_cb);
+	if (chip->dt.use_esr_sw) {
+		alarm_init(&fg->esr_sw_timer, ALARM_BOOTTIME, fg_esr_sw_timer);
+		if (chip->dt.esr_timer_charging[TIMER_MAX] != -EINVAL)
+			fg->esr_wakeup_ms =
+				chip->dt.esr_timer_charging[TIMER_MAX] * 1460;
+		else
+			fg->esr_wakeup_ms = 140000;	/* 140 seconds */
 	}
 
 	fg->awake_votable = create_votable("FG_WS", VOTE_SET_ANY, fg_awake_cb,
@@ -5470,34 +5513,6 @@ static int fg_gen3_probe(struct platform_device *pdev)
 		goto exit;
 	}
 
-	rc = fg_parse_dt(chip);
-	if (rc < 0) {
-		dev_err(fg->dev, "Error in reading DT parameters, rc:%d\n",
-			rc);
-		goto exit;
-	}
-
-	mutex_init(&fg->bus_lock);
-	mutex_init(&fg->sram_rw_lock);
-	mutex_init(&fg->charge_full_lock);
-	mutex_init(&chip->cyc_ctr.lock);
-	mutex_init(&chip->cl.lock);
-	mutex_init(&chip->ttf.lock);
-	mutex_init(&fg->qnovo_esr_ctrl_lock);
-	spin_lock_init(&fg->suspend_lock);
-	spin_lock_init(&fg->awake_lock);
-	init_completion(&fg->soc_update);
-	init_completion(&fg->soc_ready);
-	INIT_DELAYED_WORK(&fg->profile_load_work, profile_load_work);
-	INIT_DELAYED_WORK(&chip->pl_enable_work, pl_enable_work);
-	INIT_WORK(&fg->status_change_work, status_change_work);
-	INIT_WORK(&fg->esr_sw_work, fg_esr_sw_work);
-	INIT_DELAYED_WORK(&chip->ttf_work, ttf_work);
-	INIT_DELAYED_WORK(&fg->sram_dump_work, sram_dump_work);
-	INIT_WORK(&fg->esr_filter_work, esr_filter_work);
-	alarm_init(&fg->esr_filter_alarm, ALARM_BOOTTIME,
-			fg_esr_filter_alarm_cb);
-
 	fg_create_debugfs(fg);
 
 	rc = fg_memif_init(fg);
@@ -5516,23 +5531,6 @@ static int fg_gen3_probe(struct platform_device *pdev)
 		goto exit;
 	}
 
-	if (chip->dt.use_esr_sw) {
-		if (alarmtimer_get_rtcdev()) {
-			alarm_init(&fg->esr_sw_timer, ALARM_BOOTTIME,
-				fg_esr_sw_timer);
-		} else {
-			pr_err("Failed to get esw_sw alarm-timer\n");
-			/* RTC always registers, hence defer until it passes */
-			rc = -EPROBE_DEFER;
-			goto exit;
-		}
-		if (chip->dt.esr_timer_charging[TIMER_MAX] != -EINVAL)
-			fg->esr_wakeup_ms =
-				chip->dt.esr_timer_charging[TIMER_MAX] * 1460;
-		else
-			fg->esr_wakeup_ms = 140000;	/* 140 seconds */
-	}
-
 	/* Register the power supply */
 	fg_psy_cfg.drv_data = chip;
 	fg_psy_cfg.of_node = NULL;
@@ -5541,8 +5539,8 @@ static int fg_gen3_probe(struct platform_device *pdev)
 	fg->fg_psy = devm_power_supply_register(fg->dev, &fg_psy_desc,
 			&fg_psy_cfg);
 	if (IS_ERR(fg->fg_psy)) {
-		pr_err("failed to register fg_psy rc = %ld\n",
-				PTR_ERR(fg->fg_psy));
+		rc = PTR_ERR(fg->fg_psy);
+		pr_err("failed to register fg_psy rc = %d\n", rc);
 		goto exit;
 	}
 

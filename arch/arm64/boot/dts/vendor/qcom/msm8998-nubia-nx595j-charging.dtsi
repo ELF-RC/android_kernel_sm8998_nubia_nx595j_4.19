@@ -14,7 +14,15 @@
 	qcom,usb-icl-ua = <2000000>;
 };
 
+&vendor {
+	nx595j_batterydata: qcom,battery-data {
+		qcom,batt-id-range-pct = <15>;
+		#include "msm8998-nubia-nx595j-batterydata-scud-3200mah.dtsi"
+	};
+};
+
 &pmi8998_fg {
+	qcom,battery-data = <&nx595j_batterydata>;
 	qcom,fg-recharge-soc-thr = <99>;
 	qcom,fg-recharge-voltage = <4340>;
 	qcom,battery-thermal-coefficients = [bd 50 ff];
@@ -22,11 +30,6 @@
 	qcom,fg-jeita-hyst-temp = <2>;
 	qcom,fg-chg-term-current = <200>;
 	qcom,fg-sys-term-current = <(-250)>;
-
-	qcom,battery-data {
-		qcom,batt-id-range-pct = <15>;
-		#include "msm8998-nubia-nx595j-batterydata-scud-3200mah.dtsi"
-	};
 };
 
 &spmi_bus {
