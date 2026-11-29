@@ -8,6 +8,20 @@
  * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
  */
 
+/* The Android vibrator HAL on NX595J uses the legacy timed-output ABI. */
+&pmi8998_haptics {
+	compatible = "qcom,qpnp-haptic";
+	interrupt-names = "sc-irq", "play-irq";
+	qcom,actuator-type = "lra";
+	qcom,wave-shape = "square";
+	qcom,int-pwm-freq-khz = <505>;
+	/delete-property/ qcom,sc-dbc-cycles;
+	qcom,sc-deb-cycles = <8>;
+	qcom,brake-pattern = [03 03 00 00];
+	qcom,correct-lra-drive-freq;
+	status = "okay";
+};
+
 &i2c_7 {
 	status = "okay";
 	ti@5a {

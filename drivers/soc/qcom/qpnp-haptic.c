@@ -375,8 +375,8 @@ struct qpnp_hap {
 	u32				ext_pwm_freq_khz;
 	u32				wave_rep_cnt;
 	u32				wave_s_rep_cnt;
-	u32				play_irq;
-	u32				sc_irq;
+	int				play_irq;
+	int				sc_irq;
 	u32				status_flags;
 	u16				base;
 	u16				last_rate_cfg;
@@ -1082,7 +1082,7 @@ static int qpnp_hap_parse_pwm_dt(struct qpnp_hap *hap)
 	else
 		return rc;
 
-	hap->pwm_info.pwm_dev = of_pwm_get(pdev->dev.of_node, NULL);
+	hap->pwm_info.pwm_dev = devm_pwm_get(&pdev->dev, NULL);
 
 	if (IS_ERR(hap->pwm_info.pwm_dev)) {
 		rc = PTR_ERR(hap->pwm_info.pwm_dev);
@@ -2703,11 +2703,6 @@ static int qpnp_hap_parse_dt(struct qpnp_hap *hap)
 	int rc;
 
 	if (of_find_property(pdev->dev.of_node, "qcom,pmic-misc", NULL)) {
-		misc_node = of_parse_phandle(pdev->dev.of_node,
-					"qcom,pmic-misc", 0);
-		if (!misc_node)
-			return -EINVAL;
-
 		rc = of_property_read_u32(pdev->dev.of_node,
 				"qcom,misc-clk-trim-error-reg", &temp);
 		if (rc < 0) {
@@ -2720,9 +2715,15 @@ static int qpnp_hap_parse_dt(struct qpnp_hap *hap)
 			return -EINVAL;
 		}
 
+		misc_node = of_parse_phandle(pdev->dev.of_node,
+					     "qcom,pmic-misc", 0);
+		if (!misc_node)
+			return -EINVAL;
+
 		hap->misc_clk_trim_error_reg = temp;
 		rc = qpnp_misc_read_reg(misc_node, hap->misc_clk_trim_error_reg,
 				&hap->clk_trim_error_code);
+		of_node_put(misc_node);
 		if (rc < 0) {
 			pr_err("Couldn't get clk_trim_error_code, rc=%d\n", rc);
 			return -EPROBE_DEFER;
@@ -3018,6 +3019,8 @@ static int qpnp_hap_parse_dt(struct qpnp_hap *hap)
 	}
 
 	hap->play_irq = platform_get_irq_byname(hap->pdev, "play-irq");
+	if (hap->play_irq == -EPROBE_DEFER)
+		return hap->play_irq;
 	if (hap->play_irq < 0)
 		pr_warn("Unable to get play irq\n");
 
@@ -3047,6 +3050,7 @@ static int qpnp_hap_get_pmic_revid(struct qpnp_hap *hap)
 		return -EINVAL;
 	}
 	pmic_rev_id = get_revid_data(revid_dev_node);
+	of_node_put(revid_dev_node);
 	if (IS_ERR_OR_NULL(pmic_rev_id)) {
 		pr_err("Unable to get pmic_revid rc=%ld\n",
 						PTR_ERR(pmic_rev_id));
@@ -3063,11 +3067,29 @@ static int qpnp_hap_get_pmic_revid(struct qpnp_hap *hap)
 	return 0;
 }
 
+static void qpnp_hap_cleanup(void *data)
+{
+	struct qpnp_hap *hap = data;
+
+	/* The managed IRQs are released before this action runs. */
+	cancel_delayed_work_sync(&hap->sc_work);
+	cancel_work_sync(&hap->td_work);
+	hrtimer_cancel(&hap->hap_timer);
+	hrtimer_cancel(&hap->hap_test_timer);
+	cancel_work_sync(&hap->work);
+	hrtimer_cancel(&hap->auto_res_err_poll_timer);
+
+	if (hap->module_en || hap->play_mode == QPNP_HAP_PWM)
+		qpnp_hap_set(hap, false);
+	qpnp_hap_mod_enable(hap, false);
+	if (hap->vcc_pon_enabled)
+		regulator_disable(hap->vcc_pon);
+}
+
 static int qpnp_haptic_probe(struct platform_device *pdev)
 {
 	struct qpnp_hap *hap;
 	unsigned int base;
-	struct regulator *vcc_pon;
 	int rc, i;
 
 	hap = devm_kzalloc(&pdev->dev, sizeof(*hap), GFP_KERNEL);
@@ -3104,13 +3126,13 @@ static int qpnp_haptic_probe(struct platform_device *pdev)
 		return rc;
 	}
 
-	spin_lock_init(&hap->bus_lock);
-	rc = qpnp_hap_config(hap);
-	if (rc) {
-		pr_err("hap config failed\n");
-		return rc;
+	if (hap->manage_pon_supply) {
+		hap->vcc_pon = devm_regulator_get(&pdev->dev, "vcc_pon");
+		if (IS_ERR(hap->vcc_pon))
+			return PTR_ERR(hap->vcc_pon);
 	}
 
+	spin_lock_init(&hap->bus_lock);
 	mutex_init(&hap->lock);
 	mutex_init(&hap->wf_lock);
 	spin_lock_init(&hap->td_lock);
@@ -3133,10 +3155,20 @@ static int qpnp_haptic_probe(struct platform_device *pdev)
 			HRTIMER_MODE_REL);
 	hap->auto_res_err_poll_timer.function = detect_auto_res_error;
 
+	rc = devm_add_action_or_reset(&pdev->dev, qpnp_hap_cleanup, hap);
+	if (rc)
+		return rc;
+
+	rc = qpnp_hap_config(hap);
+	if (rc) {
+		pr_err("hap config failed\n");
+		return rc;
+	}
+
 	rc = timed_output_dev_register(&hap->timed_dev);
 	if (rc < 0) {
 		pr_err("timed_output registration failed\n");
-		goto timed_output_fail;
+		return rc;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(qpnp_hap_attrs); i++) {
@@ -3148,16 +3180,6 @@ static int qpnp_haptic_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (hap->manage_pon_supply) {
-		vcc_pon = regulator_get(&pdev->dev, "vcc_pon");
-		if (IS_ERR(vcc_pon)) {
-			rc = PTR_ERR(vcc_pon);
-			pr_err("regulator get failed vcc_pon rc=%d\n", rc);
-			goto sysfs_fail;
-		}
-		hap->vcc_pon = vcc_pon;
-	}
-
 	ghap = hap;
 
 	return 0;
@@ -3167,33 +3189,15 @@ sysfs_fail:
 		sysfs_remove_file(&hap->timed_dev.dev->kobj,
 				&qpnp_hap_attrs[i].attr);
 	timed_output_dev_unregister(&hap->timed_dev);
-timed_output_fail:
-	cancel_work_sync(&hap->work);
-	hrtimer_cancel(&hap->auto_res_err_poll_timer);
-	hrtimer_cancel(&hap->hap_timer);
-	mutex_destroy(&hap->lock);
-	mutex_destroy(&hap->wf_lock);
-
 	return rc;
 }
 
 static int qpnp_haptic_remove(struct platform_device *pdev)
 {
 	struct qpnp_hap *hap = dev_get_drvdata(&pdev->dev);
-	int i;
 
-	for (i = 0; i < ARRAY_SIZE(qpnp_hap_attrs); i++)
-		sysfs_remove_file(&hap->timed_dev.dev->kobj,
-				&qpnp_hap_attrs[i].attr);
-
-	cancel_work_sync(&hap->work);
-	hrtimer_cancel(&hap->auto_res_err_poll_timer);
-	hrtimer_cancel(&hap->hap_timer);
 	timed_output_dev_unregister(&hap->timed_dev);
-	mutex_destroy(&hap->lock);
-	mutex_destroy(&hap->wf_lock);
-	if (hap->vcc_pon)
-		regulator_put(hap->vcc_pon);
+	ghap = NULL;
 
 	return 0;
 }

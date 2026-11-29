@@ -14,6 +14,17 @@ config ASHMEM
 	  It is, in theory, a good memory allocator for low-memory devices,
 	  because it can discard shared memory units when under memory pressure.
 
+config ANDROID_TIMED_OUTPUT
+	tristate "Android timed-output class"
+	depends on SYSFS
+	help
+	  Register timed devices such as vibrators under
+	  /sys/class/timed_output. The enable attribute starts an output
+	  for a specified duration or stops it when written with zero.
+
+	  Enable this for legacy Android hardware abstraction layers that
+	  use this interface.
+
 config ANDROID_VSOC
 	tristate "Android Virtual SoC support"
 	default n

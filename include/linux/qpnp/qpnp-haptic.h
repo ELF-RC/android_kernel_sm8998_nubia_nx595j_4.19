@@ -13,7 +13,7 @@
 #define __QPNP_HAPTIC_H
 
 /* interface for the other module to play different sequences */
-#ifdef CONFIG_QPNP_HAPTIC
+#if IS_REACHABLE(CONFIG_QPNP_HAPTIC)
 int qpnp_hap_play_byte(u8 data, bool on);
 #else
 static inline int qpnp_hap_play_byte(u8 data, bool on)

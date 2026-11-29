@@ -990,6 +990,7 @@ config ICNSS_QMI
 config QPNP_HAPTIC
 	tristate "Haptic support for QPNP PMIC"
 	depends on ARCH_QCOM
+	depends on ANDROID_TIMED_OUTPUT && QPNP_REVID=y
 	help
 	  This option enables device driver support for the haptic peripheral
 	  found on Qualcomm Technologies, Inc. QPNP PMICs.  The haptic
