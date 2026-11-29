@@ -14,6 +14,16 @@ config QRTR
 
 if QRTR
 
+config QRTR_NS
+	bool "In-kernel Qualcomm IPC Router name service"
+	depends on QRTR=y
+	help
+	  Run QRTR service registration and lookup in the kernel. This is
+	  useful on systems that use QRTR with vendor software that does not
+	  ship a qrtr-ns daemon.
+
+	  Leave this disabled if the system starts its own name server.
+
 config QRTR_WAKEUP_MS
 	int "QRTR Wakeup timeout"
 	default 0

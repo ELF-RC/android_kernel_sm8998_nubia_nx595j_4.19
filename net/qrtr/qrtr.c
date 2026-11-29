@@ -1584,6 +1584,8 @@ static int qrtr_local_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		return 0;
 	}
 	if (!ipc || &ipc->sk == skb->sk) { /* do not send to self */
+		if (ipc)
+			qrtr_port_put(ipc);
 		kfree_skb(skb);
 		return -ENODEV;
 	}
@@ -2121,6 +2123,13 @@ static int __init qrtr_proto_init(void)
 	}
 
 	qrtr_backup_init();
+
+	if (!rc && IS_ENABLED(CONFIG_QRTR_NS)) {
+		int ns_rc = qrtr_ns_init();
+
+		if (ns_rc)
+			pr_err("qrtr: failed to start name service: %d\n", ns_rc);
+	}
 
 	return rc;
 }
