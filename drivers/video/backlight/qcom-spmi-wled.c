@@ -1323,6 +1323,29 @@ static int wled4_setup(struct wled *wled)
 	if (rc < 0)
 		return rc;
 
+	/*
+	 * The short-circuit handler toggles the module and masks or unmasks
+	 * its OVP IRQ. Set up OVP before the short-circuit handler can run.
+	 */
+	if (wled->ovp_irq >= 0) {
+		rc = devm_request_threaded_irq(&wled->pdev->dev, wled->ovp_irq,
+				NULL, wled_ovp_irq_handler, IRQF_ONESHOT,
+				"wled_ovp_irq", wled);
+		if (rc < 0) {
+			pr_err("Unable to request ovp(%d) IRQ(err:%d)\n",
+				wled->ovp_irq, rc);
+			return rc;
+		}
+
+		rc = regmap_read(wled->regmap, wled->ctrl_addr +
+				WLED_CTRL_MOD_ENABLE, &val);
+		/* Disable the OVP IRQ only if the module is not enabled. */
+		if (!rc && !(val & WLED_CTRL_MOD_EN_MASK)) {
+			disable_irq(wled->ovp_irq);
+			wled->ovp_irq_disabled = true;
+		}
+	}
+
 	if (wled->sc_irq >= 0) {
 		rc = devm_request_threaded_irq(&wled->pdev->dev, wled->sc_irq,
 				NULL, wled_sc_irq_handler, IRQF_ONESHOT,
@@ -1354,25 +1377,6 @@ static int wled4_setup(struct wled *wled)
 				WLED_EXT_FET_DTEST2);
 		if (rc < 0)
 			return rc;
-	}
-
-	if (wled->ovp_irq >= 0) {
-		rc = devm_request_threaded_irq(&wled->pdev->dev, wled->ovp_irq,
-				NULL, wled_ovp_irq_handler, IRQF_ONESHOT,
-				"wled_ovp_irq", wled);
-		if (rc < 0) {
-			pr_err("Unable to request ovp(%d) IRQ(err:%d)\n",
-				wled->ovp_irq, rc);
-			return rc;
-		}
-
-		rc = regmap_read(wled->regmap, wled->ctrl_addr +
-				WLED_CTRL_MOD_ENABLE, &val);
-		/* disable the OVP irq only if the module is not enabled */
-		if (!rc && !(val & WLED_CTRL_MOD_EN_MASK)) {
-			disable_irq(wled->ovp_irq);
-			wled->ovp_irq_disabled = true;
-		}
 	}
 
 	return 0;
