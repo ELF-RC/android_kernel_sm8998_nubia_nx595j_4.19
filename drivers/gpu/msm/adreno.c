@@ -2654,6 +2654,18 @@ static int adreno_prop_device_qtimer(struct kgsl_device *device,
 	return copy_prop(param, &qtimerprop, sizeof(qtimerprop));
 }
 
+static int adreno_prop_ib_timeout(struct kgsl_device *device,
+		struct kgsl_device_getproperty *param)
+{
+	u32 timeout = READ_ONCE(adreno_drawobj_timeout);
+
+	/* Legacy Adreno userspace expects a nonzero timeout in milliseconds. */
+	if (param->sizebytes != sizeof(timeout) || !timeout)
+		return -EINVAL;
+
+	return copy_prop(param, &timeout, sizeof(timeout));
+}
+
 static int adreno_prop_s32(struct kgsl_device *device,
 		struct kgsl_device_getproperty *param)
 {
@@ -2744,6 +2756,7 @@ static const struct {
 	{ KGSL_PROP_DEVICE_SHADOW, adreno_prop_device_shadow },
 	{ KGSL_PROP_DEVICE_QDSS_STM, adreno_prop_device_qdss_stm },
 	{ KGSL_PROP_DEVICE_QTIMER, adreno_prop_device_qtimer },
+	{ KGSL_PROP_IB_TIMEOUT, adreno_prop_ib_timeout },
 	{ KGSL_PROP_MMU_ENABLE, adreno_prop_s32 },
 	{ KGSL_PROP_INTERRUPT_WAITS, adreno_prop_s32 },
 	{ KGSL_PROP_UCHE_GMEM_VADDR, adreno_prop_uche_gmem_addr },
