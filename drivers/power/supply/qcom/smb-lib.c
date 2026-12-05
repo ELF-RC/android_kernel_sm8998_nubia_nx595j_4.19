@@ -1010,37 +1010,32 @@ enable_icl_changed_interrupt:
 
 int smblib_get_icl_current(struct smb_charger *chg, int *icl_ua)
 {
-	int rc = 0;
+	struct smb_chg_param *param;
+	int rc;
 	u8 load_cfg;
-	bool override;
 
 	if (((chg->typec_mode == POWER_SUPPLY_TYPEC_SOURCE_DEFAULT)
 		|| (chg->connector_type == POWER_SUPPLY_CONNECTOR_MICRO_USB))
-		&& (chg->usb_psy_desc.type == POWER_SUPPLY_TYPE_USB)) {
-		rc = get_sdp_current(chg, icl_ua);
-		if (rc < 0) {
-			smblib_err(chg, "Couldn't get SDP ICL rc=%d\n", rc);
-			return rc;
-		}
-	} else {
-		rc = smblib_read(chg, USBIN_LOAD_CFG_REG, &load_cfg);
-		if (rc < 0) {
-			smblib_err(chg, "Couldn't get load cfg rc=%d\n", rc);
-			return rc;
-		}
-		override = load_cfg & ICL_OVERRIDE_AFTER_APSD_BIT;
-		if (!override)
-			return INT_MAX;
+		&& (chg->real_charger_type == POWER_SUPPLY_TYPE_USB))
+		return get_sdp_current(chg, icl_ua);
 
-		/* override is set */
-		rc = smblib_get_charge_param(chg, &chg->param.usb_icl, icl_ua);
-		if (rc < 0) {
-			smblib_err(chg, "Couldn't get HC ICL rc=%d\n", rc);
-			return rc;
-		}
+	rc = smblib_read(chg, USBIN_LOAD_CFG_REG, &load_cfg);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't get load cfg rc=%d\n", rc);
+		return rc;
 	}
 
-	return 0;
+	if (load_cfg & ICL_OVERRIDE_AFTER_APSD_BIT)
+		param = &chg->param.usb_icl;
+	else
+		param = &chg->param.icl_stat;
+
+	rc = smblib_get_charge_param(chg, param, icl_ua);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't get USB input current limit rc=%d\n",
+			   rc);
+
+	return rc;
 }
 
 int smblib_toggle_stat(struct smb_charger *chg, int reset)

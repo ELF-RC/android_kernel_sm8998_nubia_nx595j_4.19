@@ -397,6 +397,18 @@ static int smb2_parse_dt(struct smb2 *chip)
 	return 0;
 }
 
+static int smb2_get_limit_vote(struct votable *votable, const char *client,
+			      union power_supply_propval *val)
+{
+	int limit = get_client_vote(votable, client);
+
+	if (limit < 0)
+		return -ENODATA;
+
+	val->intval = limit;
+	return 0;
+}
+
 /************************
  * USB PSY REGISTRATION *
  ************************/
@@ -470,7 +482,7 @@ static int smb2_usb_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_usb_voltage_now(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_PD_CURRENT_MAX:
-		val->intval = get_client_vote(chg->usb_icl_votable, PD_VOTER);
+		rc = smb2_get_limit_vote(chg->usb_icl_votable, PD_VOTER, val);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		rc = smblib_get_prop_input_current_settled(chg, val);
@@ -532,7 +544,7 @@ static int smb2_usb_get_prop(struct power_supply *psy,
 		rc = smblib_get_pe_start(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
-		val->intval = get_client_vote(chg->usb_icl_votable, CTM_VOTER);
+		rc = smb2_get_limit_vote(chg->usb_icl_votable, CTM_VOTER, val);
 		break;
 	case POWER_SUPPLY_PROP_HW_CURRENT_MAX:
 		rc = smblib_get_charge_current(chg, &val->intval);
@@ -547,8 +559,8 @@ static int smb2_usb_get_prop(struct power_supply *psy,
 		val->intval = chg->voltage_min_uv;
 		break;
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
-		val->intval = get_client_vote(chg->usb_icl_votable,
-					      USB_PSY_VOTER);
+		rc = smb2_get_limit_vote(chg->usb_icl_votable,
+					 USB_PSY_VOTER, val);
 		break;
 	case POWER_SUPPLY_PROP_CONNECTOR_TYPE:
 		val->intval = chg->connector_type;
@@ -1140,20 +1152,19 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_charge_qnovo_enable(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
-		val->intval = get_client_vote_locked(chg->fv_votable,
-				QNOVO_VOTER);
+		rc = smb2_get_limit_vote(chg->fv_votable, QNOVO_VOTER, val);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_QNOVO:
-		val->intval = get_client_vote_locked(chg->fcc_votable,
-				QNOVO_VOTER);
+		rc = smb2_get_limit_vote(chg->fcc_votable, QNOVO_VOTER, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
-		val->intval = get_client_vote(chg->fcc_votable,
-					      BATT_PROFILE_VOTER);
+		rc = smb2_get_limit_vote(chg->fcc_votable,
+					 BATT_PROFILE_VOTER, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		val->intval = get_client_vote(chg->fcc_votable,
-					      FG_ESR_VOTER);
+		val->intval = get_effective_result(chg->fcc_votable);
+		if (val->intval < 0)
+			rc = -ENODATA;
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
