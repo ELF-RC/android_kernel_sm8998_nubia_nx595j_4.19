@@ -23,6 +23,7 @@
 
 &pmi8998_fg {
 	qcom,battery-data = <&nx595j_batterydata>;
+	qcom,fg-force-load-profile;
 	qcom,fg-recharge-soc-thr = <99>;
 	qcom,fg-recharge-voltage = <4340>;
 	qcom,battery-thermal-coefficients = [bd 50 ff];

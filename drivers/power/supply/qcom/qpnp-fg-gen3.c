@@ -229,6 +229,7 @@ struct fg_gen3_chip {
 	struct delayed_work	pl_enable_work;
 	enum slope_limit_status	slope_limit_sts;
 	char			batt_profile[PROFILE_LEN];
+	int			design_cap_uah;
 	int			esr_timer_charging_default[NUM_ESR_TIMERS];
 	int			ki_coeff_full_soc;
 	bool			ki_coeff_dischg_en;
@@ -807,6 +808,7 @@ static int fg_get_batt_profile(struct fg_dev *fg)
 	struct device_node *node = fg->dev->of_node;
 	struct device_node *batt_node, *profile_node;
 	const char *data;
+	u32 design_cap_mah;
 	int rc, len;
 
 	batt_node = of_parse_phandle(node, "qcom,battery-data", 0);
@@ -867,6 +869,12 @@ static int fg_get_batt_profile(struct fg_dev *fg)
 		pr_err("battery profile incorrect size: %d\n", len);
 		return -EINVAL;
 	}
+
+	chip->design_cap_uah = 0;
+	if (!of_property_read_u32(profile_node, "qcom,nom-batt-capacity-mah",
+				 &design_cap_mah) &&
+	    design_cap_mah <= INT_MAX / 1000)
+		chip->design_cap_uah = design_cap_mah * 1000;
 
 	fg->profile_available = true;
 	memcpy(chip->batt_profile, data, len);
@@ -3704,7 +3712,11 @@ static int fg_psy_get_property(struct power_supply *psy,
 		rc = fg_get_sram_prop(fg, FG_SRAM_OCV, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		pval->intval = chip->cl.nom_cap_uah;
+		if (fg->profile_load_status == PROFILE_LOADED &&
+		    chip->design_cap_uah)
+			pval->intval = chip->design_cap_uah;
+		else
+			pval->intval = chip->cl.nom_cap_uah;
 		break;
 	case POWER_SUPPLY_PROP_RESISTANCE_ID:
 		pval->intval = fg->batt_id_ohms;
@@ -3725,7 +3737,9 @@ static int fg_psy_get_property(struct power_supply *psy,
 		rc = fg_get_charge_raw(fg, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
-		pval->intval = chip->cl.init_cc_uah;
+		if (fg->battery_missing || !fg->soc_reporting_ready)
+			return -ENODATA;
+		rc = fg_get_charge_counter_shadow(fg, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		pval->intval = chip->cl.learned_cc_uah;
