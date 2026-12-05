@@ -206,8 +206,8 @@ static int bcm2079x_open(struct inode *inode, struct file *file)
 	mutex_lock(&nfc->lock);
 	if (!nfc->users) {
 		/*
-		 * Keep the pin-controlled reference clock available during the
-		 * HAL's power sequence, including when it pulses enable low.
+		 * Keep the reference clock available during the HAL's power
+		 * sequence, including when it pulses enable low.
 		 */
 		ret = clk_prepare_enable(nfc->ref_clk);
 		if (ret)
