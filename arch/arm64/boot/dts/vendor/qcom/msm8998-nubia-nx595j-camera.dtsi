@@ -9,8 +9,8 @@
  *
  * The 4.4 mmcc clock names are mapped to the target clock ids, and
  * the PM8998 GPIO outputs are translated to the target pmic-gpio
- * pinctrl binding. The camera sensor drivers for the specific
- * sensors are not present in this tree yet.
+ * pinctrl binding. The factory HAL supplies the sensor-specific probe
+ * parameters and EEPROM maps.
  */
 
 &soc {
@@ -31,6 +31,16 @@
 		qcom,switch-source = <&pmi8998_switch1>;
 		status = "ok";
 	};
+};
+
+&pmi8998_switch0 {
+	/* Rear warm and cool LED channels. */
+	qcom,led-mask = <3>;
+};
+
+&pmi8998_switch1 {
+	/* Separate front LED channel. */
+	qcom,led-mask = <4>;
 };
 
 &cci {
@@ -61,8 +71,10 @@
 		qcom,cam-vreg-op-mode = <0 80000 105000>;
 		qcom,gpio-no-mux = <0>;
 		pinctrl-names = "cam_default", "cam_suspend";
-		pinctrl-0 = <&cam_sensor_mclk0_active &cam_sensor_rear_active>;
-		pinctrl-1 = <&cam_sensor_mclk0_suspend &cam_sensor_rear_suspend>;
+		pinctrl-0 = <&cam_sensor_mclk0_active &cam_sensor_rear_active
+			     &cam_vdig_gpio20>;
+		pinctrl-1 = <&cam_sensor_mclk0_suspend &cam_sensor_rear_suspend
+			     &cam_vdig_gpio20>;
 		gpios = <&tlmm 13 0>,
 			<&tlmm 30 0>,
 			<&pm8998_gpios 20 0>,
@@ -102,8 +114,10 @@
 		qcom,cam-vreg-op-mode = <105000 0 80000>;
 		qcom,gpio-no-mux = <0>;
 		pinctrl-names = "cam_default", "cam_suspend";
-		pinctrl-0 = <&cam_sensor_mclk1_active &cam_sensor_front_active>;
-		pinctrl-1 = <&cam_sensor_mclk1_suspend &cam_sensor_front_suspend>;
+		pinctrl-0 = <&cam_sensor_mclk1_active &cam_sensor_front_active
+			     &cam_vdig_gpio9>;
+		pinctrl-1 = <&cam_sensor_mclk1_suspend &cam_sensor_front_suspend
+			     &cam_vdig_gpio9>;
 		gpios = <&tlmm 14 0>,
 			<&tlmm 28 0>,
 			<&pm8998_gpios 9 0>;
@@ -219,8 +233,10 @@
 		qcom,cam-vreg-op-mode = <0 80000 105000>;
 		qcom,gpio-no-mux = <0>;
 		pinctrl-names = "cam_default", "cam_suspend";
-		pinctrl-0 = <&cam_sensor_mclk0_active &cam_sensor_rear_active>;
-		pinctrl-1 = <&cam_sensor_mclk0_suspend &cam_sensor_rear_suspend>;
+		pinctrl-0 = <&cam_sensor_mclk0_active &cam_sensor_rear_active
+			     &cam_vdig_gpio20>;
+		pinctrl-1 = <&cam_sensor_mclk0_suspend &cam_sensor_rear_suspend
+			     &cam_vdig_gpio20>;
 		gpios = <&tlmm 13 0>,
 			<&tlmm 30 0>,
 			<&pm8998_gpios 20 0>,
@@ -265,8 +281,10 @@
 		qcom,cam-vreg-op-mode = <105000 0 80000>;
 		qcom,gpio-no-mux = <0>;
 		pinctrl-names = "cam_default", "cam_suspend";
-		pinctrl-0 = <&cam_sensor_mclk1_active &cam_sensor_front_active>;
-		pinctrl-1 = <&cam_sensor_mclk1_suspend &cam_sensor_front_suspend>;
+		pinctrl-0 = <&cam_sensor_mclk1_active &cam_sensor_front_active
+			     &cam_vdig_gpio9>;
+		pinctrl-1 = <&cam_sensor_mclk1_suspend &cam_sensor_front_suspend
+			     &cam_vdig_gpio9>;
 		gpios = <&tlmm 14 0>,
 			<&tlmm 28 0>,
 			<&pm8998_gpios 9 0>;
@@ -388,7 +406,37 @@
 };
 
 &pm8998_gpios {
-	/* GPIO 9 - CAMERA SENSOR 2 VDIG output */
+	/* GPIO20 at peripheral 0xd3 is present and powers the IMX362. */
+	qcom,gpios-disallowed = <3 15 22 24 25 26>;
+	interrupts = <0 0xc0 0 IRQ_TYPE_NONE>,
+		     <0 0xc1 0 IRQ_TYPE_NONE>,
+		     <0 0xc3 0 IRQ_TYPE_NONE>,
+		     <0 0xc4 0 IRQ_TYPE_NONE>,
+		     <0 0xc5 0 IRQ_TYPE_NONE>,
+		     <0 0xc6 0 IRQ_TYPE_NONE>,
+		     <0 0xc7 0 IRQ_TYPE_NONE>,
+		     <0 0xc8 0 IRQ_TYPE_NONE>,
+		     <0 0xc9 0 IRQ_TYPE_NONE>,
+		     <0 0xca 0 IRQ_TYPE_NONE>,
+		     <0 0xcb 0 IRQ_TYPE_NONE>,
+		     <0 0xcc 0 IRQ_TYPE_NONE>,
+		     <0 0xcd 0 IRQ_TYPE_NONE>,
+		     <0 0xcf 0 IRQ_TYPE_NONE>,
+		     <0 0xd0 0 IRQ_TYPE_NONE>,
+		     <0 0xd1 0 IRQ_TYPE_NONE>,
+		     <0 0xd2 0 IRQ_TYPE_NONE>,
+		     <0 0xd3 0 IRQ_TYPE_NONE>,
+		     <0 0xd4 0 IRQ_TYPE_NONE>,
+		     <0 0xd6 0 IRQ_TYPE_NONE>;
+	interrupt-names = "pm8998_gpio1", "pm8998_gpio2",
+			  "pm8998_gpio4", "pm8998_gpio5", "pm8998_gpio6",
+			  "pm8998_gpio7", "pm8998_gpio8", "pm8998_gpio9",
+			  "pm8998_gpio10", "pm8998_gpio11", "pm8998_gpio12",
+			  "pm8998_gpio13", "pm8998_gpio14", "pm8998_gpio16",
+			  "pm8998_gpio17", "pm8998_gpio18", "pm8998_gpio19",
+			  "pm8998_gpio20", "pm8998_gpio21", "pm8998_gpio23";
+
+	/* Main front sensor VDIG enable. */
 	cam_vdig_gpio9: gpio9 {
 		pins = "gpio9";
 		function = "normal";

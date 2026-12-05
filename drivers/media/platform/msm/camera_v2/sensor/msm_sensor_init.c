@@ -59,7 +59,7 @@ static int msm_sensor_wait_for_probe_done(struct msm_sensor_init_t *s_init)
 
 /* Static function definition */
 static int32_t msm_sensor_driver_cmd(struct msm_sensor_init_t *s_init,
-	void *arg)
+	void *arg, bool nubia)
 {
 	int32_t                      rc = 0;
 	struct sensor_init_cfg_data *cfg = (struct sensor_init_cfg_data *)arg;
@@ -76,7 +76,7 @@ static int32_t msm_sensor_driver_cmd(struct msm_sensor_init_t *s_init,
 		s_init->module_init_status = 0;
 		rc = msm_sensor_driver_probe(cfg->cfg.setting,
 			&cfg->probed_info,
-			cfg->entity_name);
+			cfg->entity_name, nubia);
 		mutex_unlock(&s_init->imutex);
 		if (rc < 0)
 			pr_err_ratelimited("%s failed (non-fatal) rc %d\n",
@@ -116,7 +116,7 @@ static long msm_sensor_init_subdev_ioctl(struct v4l2_subdev *sd,
 
 	switch (cmd) {
 	case VIDIOC_MSM_SENSOR_INIT_CFG:
-		rc = msm_sensor_driver_cmd(s_init, arg);
+		rc = msm_sensor_driver_cmd(s_init, arg, false);
 		break;
 
 	default:
@@ -137,6 +137,28 @@ static long msm_sensor_init_subdev_do_ioctl(
 	struct sensor_init_cfg_data32 *u32 =
 		(struct sensor_init_cfg_data32 *)arg;
 	struct sensor_init_cfg_data sensor_init_data;
+
+	/*
+	 * The extra module_id gives the vendor's 32-bit request the same
+	 * ioctl number as the native request, but moves its setting field.
+	 */
+	if (cmd == VIDIOC_MSM_NUBIA_SENSOR_INIT_CFG32 &&
+	    msm_camera_has_nubia_abi()) {
+		struct msm_nubia_sensor_init_cfg32 *nubia_cfg = arg;
+		struct msm_sensor_init_t *ctrl = v4l2_get_subdevdata(sd);
+
+		memset(&sensor_init_data, 0, sizeof(sensor_init_data));
+		sensor_init_data.cfgtype = nubia_cfg->cfgtype;
+		sensor_init_data.cfg.setting = compat_ptr(nubia_cfg->setting);
+		rc = msm_sensor_driver_cmd(ctrl, &sensor_init_data, true);
+		if (!rc && nubia_cfg->cfgtype == CFG_SINIT_PROBE) {
+			nubia_cfg->probed_info.info = sensor_init_data.probed_info;
+			nubia_cfg->probed_info.module_id = 0;
+			strscpy(nubia_cfg->entity_name, sensor_init_data.entity_name,
+				sizeof(nubia_cfg->entity_name));
+		}
+		return rc;
+	}
 
 	switch (cmd) {
 	case VIDIOC_MSM_SENSOR_INIT_CFG32:

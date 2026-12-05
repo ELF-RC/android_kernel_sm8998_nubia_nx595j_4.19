@@ -1087,16 +1087,22 @@ static int32_t msm_csid_cmd32(struct csid_device *csid_dev, void *arg)
 	}
 	case CSID_CFG: {
 
-		struct msm_camera_csid_params csid_params;
+		struct msm_camera_csid_params csid_params = { 0 };
 		struct msm_camera_csid_vc_cfg *vc_cfg = NULL;
 		int i = 0;
 		struct msm_camera_csid_lut_params32 lut_par32;
-		struct msm_camera_csid_params32 csid_params32;
+		struct msm_camera_csid_params32 csid_params32 = { 0 };
 		struct msm_camera_csid_vc_cfg vc_cfg32;
+		size_t params_size = sizeof(csid_params32);
+
+		/* The Nubia 32-bit request ends after csi_3p_sel. */
+		if (msm_camera_has_nubia_abi())
+			params_size = offsetof(struct msm_camera_csid_params32,
+					       is_secure);
 
 		if (copy_from_user(&csid_params32,
 			(void __user *)compat_ptr(arg32->cfg.csid_params),
-			sizeof(struct msm_camera_csid_params32))) {
+			params_size)) {
 			pr_err("%s: %d failed\n", __func__, __LINE__);
 			rc = -EFAULT;
 			break;

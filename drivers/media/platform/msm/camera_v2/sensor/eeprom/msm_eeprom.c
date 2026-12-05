@@ -341,8 +341,10 @@ static int eeprom_parse_memory_map(struct msm_eeprom_ctrl_t *e_ctrl,
 	}
 	e_ctrl->cal_data.mapdata =
 		kzalloc(e_ctrl->cal_data.num_data, GFP_KERNEL);
-	if (!e_ctrl->cal_data.mapdata)
-		return -ENOMEM;
+	if (!e_ctrl->cal_data.mapdata) {
+		rc = -ENOMEM;
+		goto clean_up;
+	}
 
 	memptr = e_ctrl->cal_data.mapdata;
 	for (j = 0; j < eeprom_map_array->msm_size_of_max_mappings; j++) {
@@ -412,7 +414,8 @@ static int eeprom_parse_memory_map(struct msm_eeprom_ctrl_t *e_ctrl,
 			default:
 				pr_err("%s: %d Invalid i2c operation LC:%d\n",
 					__func__, __LINE__, i);
-				return -EINVAL;
+				rc = -EINVAL;
+				goto clean_up;
 			}
 		}
 	}
@@ -708,6 +711,7 @@ static long msm_eeprom_subdev_ioctl(struct v4l2_subdev *sd,
 {
 	struct msm_eeprom_ctrl_t *e_ctrl = v4l2_get_subdevdata(sd);
 	void *argp = (void *)arg;
+	int ret;
 
 	CDBG("%s E\n", __func__);
 	CDBG("%s:%d a_ctrl %pK argp %pK\n", __func__, __LINE__, e_ctrl, argp);
@@ -715,7 +719,10 @@ static long msm_eeprom_subdev_ioctl(struct v4l2_subdev *sd,
 	case VIDIOC_MSM_SENSOR_GET_SUBDEV_ID:
 		return msm_eeprom_get_subdev_id(e_ctrl, argp);
 	case VIDIOC_MSM_EEPROM_CFG:
-		return msm_eeprom_config(e_ctrl, argp);
+		mutex_lock(e_ctrl->eeprom_mutex);
+		ret = msm_eeprom_config(e_ctrl, argp);
+		mutex_unlock(e_ctrl->eeprom_mutex);
+		return ret;
 	default:
 		return -ENOIOCTLCMD;
 	}
@@ -1411,34 +1418,78 @@ static int msm_eeprom_spi_remove(struct spi_device *sdev)
 
 #ifdef CONFIG_COMPAT
 static void msm_eeprom_copy_power_settings_compat(
-	struct msm_sensor_power_setting_array *ps,
-	struct msm_sensor_power_setting_array32 *ps32)
+	struct msm_sensor_power_setting *dst,
+	const struct msm_sensor_power_setting32 *src, unsigned int count)
 {
-	uint16_t i = 0;
+	unsigned int i;
 
-	ps->size = ps32->size;
-	for (i = 0; i < ps32->size; i++) {
-		ps->power_setting_a[i].config_val =
-			ps32->power_setting_a[i].config_val;
-		ps->power_setting_a[i].delay =
-			ps32->power_setting_a[i].delay;
-		ps->power_setting_a[i].seq_type =
-			ps32->power_setting_a[i].seq_type;
-		ps->power_setting_a[i].seq_val =
-			ps32->power_setting_a[i].seq_val;
+	for (i = 0; i < count; i++) {
+		dst[i].config_val = src[i].config_val;
+		dst[i].delay = src[i].delay;
+		dst[i].seq_type = src[i].seq_type;
+		dst[i].seq_val = src[i].seq_val;
+	}
+}
+
+static int msm_eeprom_get_power_settings_compat(
+	struct msm_camera_power_ctrl_t *power, void __user *setting)
+{
+	const struct msm_sensor_power_setting32 *up, *down;
+	struct msm_sensor_power_setting *power_up, *power_down;
+	unsigned int up_count, down_count, max_settings;
+	void *data;
+	int ret = -EINVAL;
+
+	if (msm_camera_has_nubia_abi()) {
+		struct msm_nubia_power_setting_array32 *cfg;
+
+		cfg = memdup_user(setting, sizeof(*cfg));
+		if (IS_ERR(cfg))
+			return PTR_ERR(cfg);
+		data = cfg;
+		up = cfg->power_setting_a;
+		down = cfg->power_down_setting_a;
+		up_count = cfg->size;
+		down_count = cfg->size_down;
+		max_settings = MSM_NUBIA_MAX_POWER_CONFIG;
+	} else {
+		struct msm_sensor_power_setting_array32 *cfg;
+
+		cfg = memdup_user(setting, sizeof(*cfg));
+		if (IS_ERR(cfg))
+			return PTR_ERR(cfg);
+		data = cfg;
+		up = cfg->power_setting_a;
+		down = cfg->power_down_setting_a;
+		up_count = cfg->size;
+		down_count = cfg->size_down;
+		max_settings = MAX_POWER_CONFIG;
 	}
 
-	ps->size_down = ps32->size_down;
-	for (i = 0; i < ps32->size_down; i++) {
-		ps->power_down_setting_a[i].config_val =
-			ps32->power_down_setting_a[i].config_val;
-		ps->power_down_setting_a[i].delay =
-			ps32->power_down_setting_a[i].delay;
-		ps->power_down_setting_a[i].seq_type =
-			ps32->power_down_setting_a[i].seq_type;
-		ps->power_down_setting_a[i].seq_val =
-			ps32->power_down_setting_a[i].seq_val;
+	if (!up_count || up_count > max_settings ||
+	    !down_count || down_count > max_settings)
+		goto out;
+
+	ret = -ENOMEM;
+	power_up = kcalloc(up_count, sizeof(*power_up), GFP_KERNEL);
+	if (!power_up)
+		goto out;
+	power_down = kcalloc(down_count, sizeof(*power_down), GFP_KERNEL);
+	if (!power_down) {
+		kfree(power_up);
+		goto out;
 	}
+
+	msm_eeprom_copy_power_settings_compat(power_up, up, up_count);
+	msm_eeprom_copy_power_settings_compat(power_down, down, down_count);
+	power->power_setting = power_up;
+	power->power_down_setting = power_down;
+	power->power_setting_size = up_count;
+	power->power_down_setting_size = down_count;
+	ret = 0;
+out:
+	kfree(data);
+	return ret;
 }
 
 static int eeprom_config_read_cal_data32(struct msm_eeprom_ctrl_t *e_ctrl,
@@ -1475,82 +1526,20 @@ static int eeprom_config_read_cal_data32(struct msm_eeprom_ctrl_t *e_ctrl,
 static int eeprom_init_config32(struct msm_eeprom_ctrl_t *e_ctrl,
 	void *argp)
 {
-	int rc =  0;
 	struct msm_eeprom_cfg_data32 *cdata32 = argp;
-	struct msm_sensor_power_setting_array *power_setting_array = NULL;
-	struct msm_sensor_power_setting_array32 *power_setting_array32 = NULL;
-	struct msm_camera_power_ctrl_t *power_info = NULL;
-	struct msm_eeprom_memory_map_array *mem_map_array = NULL;
+	struct msm_camera_power_ctrl_t *power_info = &e_ctrl->eboard_info->power_info;
+	struct msm_eeprom_memory_map_array *mem_map_array;
+	int rc, power_down_rc;
 
-	power_setting_array32 =
-		kzalloc(sizeof(struct msm_sensor_power_setting_array32),
-			GFP_KERNEL);
-	if (!power_setting_array32) {
-		pr_err("%s:%d Mem Alloc Fail\n", __func__, __LINE__);
-		rc = -ENOMEM;
-		return rc;
-	}
-	power_setting_array =
-		kzalloc(sizeof(struct msm_sensor_power_setting_array),
-			GFP_KERNEL);
-	if (power_setting_array ==  NULL) {
-		pr_err("%s:%d Mem Alloc Fail\n", __func__, __LINE__);
-		rc = -ENOMEM;
-		goto free_mem;
-	}
-	mem_map_array =
-		kzalloc(sizeof(struct msm_eeprom_memory_map_array),
-			GFP_KERNEL);
-	if (mem_map_array == NULL) {
-		pr_err("%s:%d Mem Alloc Fail\n", __func__, __LINE__);
-		rc = -ENOMEM;
-		goto free_mem;
-	}
+	mem_map_array = memdup_user(compat_ptr(cdata32->cfg.eeprom_info.mem_map_array),
+				   sizeof(*mem_map_array));
+	if (IS_ERR(mem_map_array))
+		return PTR_ERR(mem_map_array);
 
-	if (copy_from_user(power_setting_array32,
-		(void __user *)compat_ptr(cdata32->cfg.eeprom_info
-		.power_setting_array),
-		sizeof(struct msm_sensor_power_setting_array32))) {
-		pr_err("%s:%d copy_from_user failed\n",
-			__func__, __LINE__);
-		goto free_mem;
-	}
-	CDBG("%s:%d Size of power setting array: %d",
-		__func__, __LINE__, power_setting_array32->size);
-	if (copy_from_user(mem_map_array,
-		(void __user *)
-		compat_ptr(cdata32->cfg.eeprom_info.mem_map_array),
-		sizeof(struct msm_eeprom_memory_map_array))) {
-		pr_err("%s:%d copy_from_user failed for memory map\n",
-			__func__, __LINE__);
-		goto free_mem;
-	}
-
-	power_info = &(e_ctrl->eboard_info->power_info);
-
-	if ((power_setting_array32->size > MAX_POWER_CONFIG) ||
-		(power_setting_array32->size_down > MAX_POWER_CONFIG) ||
-		(!power_setting_array32->size) ||
-		(!power_setting_array32->size_down)) {
-		pr_err("%s:%d invalid power setting size=%d size_down=%d\n",
-			__func__, __LINE__, power_setting_array32->size,
-			power_setting_array32->size_down);
-		rc = -EINVAL;
-		goto free_mem;
-	}
-	msm_eeprom_copy_power_settings_compat(
-		power_setting_array,
-		power_setting_array32);
-
-	power_info->power_setting =
-		power_setting_array->power_setting_a;
-	power_info->power_down_setting =
-		power_setting_array->power_down_setting_a;
-
-	power_info->power_setting_size =
-		power_setting_array->size;
-	power_info->power_down_setting_size =
-		power_setting_array->size_down;
+	rc = msm_eeprom_get_power_settings_compat(power_info,
+			compat_ptr(cdata32->cfg.eeprom_info.power_setting_array));
+	if (rc)
+		goto free_map;
 
 	if (e_ctrl->i2c_client.cci_client) {
 		e_ctrl->i2c_client.cci_client->i2c_freq_mode =
@@ -1569,29 +1558,32 @@ static int eeprom_init_config32(struct msm_eeprom_ctrl_t *e_ctrl,
 	if (rc < 0) {
 		pr_err("%s:%d Power Up failed for eeprom\n",
 			__func__, __LINE__);
-		goto free_mem;
+		goto free_settings;
 	}
 
 	rc = eeprom_parse_memory_map(e_ctrl, mem_map_array);
 	if (rc < 0) {
 		pr_err("%s:%d memory map parse failed\n",
 			__func__, __LINE__);
-		goto free_mem;
 	}
 
-	rc = msm_camera_power_down(power_info,
+	power_down_rc = msm_camera_power_down(power_info,
 		e_ctrl->eeprom_device_type, &e_ctrl->i2c_client);
-	if (rc < 0)
+	if (power_down_rc < 0)
 		pr_err("%s:%d Power down failed rc %d\n",
-			__func__, __LINE__, rc);
+			__func__, __LINE__, power_down_rc);
+	if (!rc)
+		rc = power_down_rc;
 
-free_mem:
-	kfree(power_setting_array32);
-	kfree(power_setting_array);
+free_settings:
+	kfree(power_info->power_setting);
+	kfree(power_info->power_down_setting);
+	power_info->power_setting = NULL;
+	power_info->power_down_setting = NULL;
+	power_info->power_setting_size = 0;
+	power_info->power_down_setting_size = 0;
+free_map:
 	kfree(mem_map_array);
-	power_setting_array32 = NULL;
-	power_setting_array = NULL;
-	mem_map_array = NULL;
 	return rc;
 }
 
@@ -1663,6 +1655,7 @@ static long msm_eeprom_subdev_ioctl32(struct v4l2_subdev *sd,
 {
 	struct msm_eeprom_ctrl_t *e_ctrl = v4l2_get_subdevdata(sd);
 	void *argp = (void *)arg;
+	int ret;
 
 	CDBG("%s E\n", __func__);
 	CDBG("%s:%d a_ctrl %pK argp %pK\n", __func__, __LINE__, e_ctrl, argp);
@@ -1670,7 +1663,10 @@ static long msm_eeprom_subdev_ioctl32(struct v4l2_subdev *sd,
 	case VIDIOC_MSM_SENSOR_GET_SUBDEV_ID:
 		return msm_eeprom_get_subdev_id(e_ctrl, argp);
 	case VIDIOC_MSM_EEPROM_CFG32:
-		return msm_eeprom_config32(e_ctrl, argp);
+		mutex_lock(e_ctrl->eeprom_mutex);
+		ret = msm_eeprom_config32(e_ctrl, argp);
+		mutex_unlock(e_ctrl->eeprom_mutex);
+		return ret;
 	default:
 		return -ENOIOCTLCMD;
 	}

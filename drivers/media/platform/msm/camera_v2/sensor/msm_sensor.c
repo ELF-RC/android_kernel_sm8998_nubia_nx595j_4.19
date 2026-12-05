@@ -371,6 +371,15 @@ static long msm_sensor_subdev_do_ioctl(
 	struct video_device *vdev = video_devdata(file);
 	struct v4l2_subdev *sd = vdev_to_v4l2_subdev(vdev);
 
+	if (cmd == VIDIOC_MSM_NUBIA_SENSOR_CFG32 && msm_camera_has_nubia_abi()) {
+		struct msm_nubia_sensor_cfg32 *cfg = arg;
+		long ret = msm_sensor_subdev_ioctl(sd, VIDIOC_MSM_SENSOR_CFG, arg);
+
+		if (!ret && cfg->cfgtype == CFG_GET_SENSOR_INFO)
+			cfg->sensor_info.module_id = 0;
+		return ret;
+	}
+
 	switch (cmd) {
 	case VIDIOC_MSM_SENSOR_CFG32:
 		cmd = VIDIOC_MSM_SENSOR_CFG;

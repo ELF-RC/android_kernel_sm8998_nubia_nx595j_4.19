@@ -285,6 +285,34 @@ static int msm_vfe48_get_clk_rates(struct vfe_device *vfe_dev,
 	return 0;
 }
 
+static int msm_vfe48_enable_clks(struct vfe_device *vfe_dev, int enable)
+{
+	struct msm_cam_clk_info *source;
+	long saved_rate;
+	int index, ret;
+
+	if (!enable || !of_machine_is_compatible("nubia,nx595j"))
+		return msm_vfe47_enable_clks(vfe_dev, enable);
+
+	index = vfe_dev->hw_info->vfe_clk_idx;
+	source = &vfe_dev->vfe_clk_info[index];
+	saved_rate = source->clk_rate;
+
+	/*
+	 * Closing the VFE drops its clock to the lowest available rate. The
+	 * factory HAL can request a pixel clock below that rate on reopen,
+	 * even for split preview. Restore the board's SVS rate before capture.
+	 */
+	source->clk_rate = max_t(long, saved_rate,
+		vfe_dev->vfe_clk_rates[MSM_VFE_CLK_RATE_SVS][index]);
+
+	ret = msm_vfe47_enable_clks(vfe_dev, enable);
+	if (ret)
+		source->clk_rate = saved_rate;
+
+	return ret;
+}
+
 static int msm_vfe48_get_regulators(struct vfe_device *vfe_dev)
 {
 	return msm_camera_get_regulator_info(vfe_dev->pdev,
@@ -622,7 +650,7 @@ struct msm_vfe_hardware_info vfe48_hw_info = {
 			.enable_regulators = msm_vfe47_enable_regulators,
 			.get_regulators = msm_vfe48_get_regulators,
 			.put_regulators = msm_vfe48_put_regulators,
-			.enable_clks = msm_vfe47_enable_clks,
+			.enable_clks = msm_vfe48_enable_clks,
 			.update_bw = msm_vfe48_update_bandwidth,
 			.init_bw_mgr = msm_vfe48_init_bandwidth_mgr,
 			.deinit_bw_mgr = msm_vfe48_deinit_bandwidth_mgr,

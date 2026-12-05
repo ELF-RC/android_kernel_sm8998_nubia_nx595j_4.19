@@ -18,10 +18,19 @@
 #include <uapi/media/msm_camsensor_sdk.h>
 
 #include <linux/compat.h>
+#include <linux/of.h>
 
 #define SECURE_CAM_RST_MODULES
 
 #ifdef CONFIG_COMPAT
+
+#define MSM_NUBIA_MAX_POWER_CONFIG	16
+#define MSM_NUBIA_INVALID_CAMERA_B	(AUX_CAMERA_B + 2)
+
+static inline bool msm_camera_has_nubia_abi(void)
+{
+	return of_machine_is_compatible("nubia,nx595j");
+}
 
 struct msm_sensor_power_setting32 {
 	enum msm_sensor_power_seq_type_t seq_type;
@@ -41,7 +50,18 @@ struct msm_sensor_power_setting_array32 {
 	uint16_t size_down;
 };
 
-struct msm_camera_sensor_slave_info32 {
+/* The 32-bit Nubia HAL has four more inline entries in each array. */
+struct msm_nubia_power_setting_array32 {
+	struct msm_sensor_power_setting32 power_setting_a[MSM_NUBIA_MAX_POWER_CONFIG];
+	compat_uptr_t power_setting;
+	uint16_t size;
+	struct msm_sensor_power_setting32
+		power_down_setting_a[MSM_NUBIA_MAX_POWER_CONFIG];
+	compat_uptr_t power_down_setting;
+	uint16_t size_down;
+};
+
+struct msm_camera_sensor_slave_info32_header {
 	char sensor_name[32];
 	char eeprom_name[32];
 	char actuator_name[32];
@@ -52,11 +72,25 @@ struct msm_camera_sensor_slave_info32 {
 	enum i2c_freq_mode_t i2c_freq_mode;
 	enum msm_camera_i2c_reg_addr_type addr_type;
 	struct msm_sensor_id_info_t sensor_id_info;
-	struct msm_sensor_power_setting_array32 power_setting_array;
+};
+
+struct msm_camera_sensor_slave_info32_tail {
 	uint8_t  is_init_params_valid;
 	struct msm_sensor_init_params sensor_init_params;
 	enum msm_sensor_output_format_t output_format;
 	uint8_t bypass_video_node_creation;
+};
+
+struct msm_camera_sensor_slave_info32 {
+	struct msm_camera_sensor_slave_info32_header header;
+	struct msm_sensor_power_setting_array32 power_setting_array;
+	struct msm_camera_sensor_slave_info32_tail tail;
+};
+
+struct msm_nubia_sensor_slave_info32 {
+	struct msm_camera_sensor_slave_info32_header header;
+	struct msm_nubia_power_setting_array32 power_setting_array;
+	struct msm_camera_sensor_slave_info32_tail tail;
 };
 
 struct msm_camera_csid_lut_params32 {
@@ -195,6 +229,23 @@ struct sensor_init_cfg_data32 {
 	} cfg;
 };
 
+struct msm_nubia_sensor_info {
+	struct msm_sensor_info_t info;
+	uint32_t module_id;
+};
+
+struct msm_nubia_sensor_init_cfg32 {
+	enum msm_sensor_init_cfg_type_t cfgtype;
+	struct msm_nubia_sensor_info probed_info;
+	char entity_name[MAX_SENSOR_NAME];
+	compat_uptr_t setting;
+};
+
+struct msm_nubia_sensor_cfg32 {
+	int cfgtype;
+	struct msm_nubia_sensor_info sensor_info;
+};
+
 struct msm_actuator_move_params_t32 {
 	int8_t dir;
 	int8_t sign_dir;
@@ -215,6 +266,17 @@ struct msm_actuator_cfg_data32 {
 		enum af_camera_name cam_name;
 	} cfg;
 };
+
+/* The vendor adds these fields to the SET_POSITION arm of the union. */
+struct msm_nubia_actuator_cfg32 {
+	struct msm_actuator_cfg_data32 data;
+	int16_t dac_output;
+	uint8_t use_dac_value;
+};
+
+#define MSM_NUBIA_CFG_SET_ACTUATOR_NAME	(CFG_ACTUATOR_INIT + 1)
+#define VIDIOC_MSM_NUBIA_ACTUATOR_CFG32 \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 6, struct msm_nubia_actuator_cfg32)
 
 struct csiphy_cfg_data32 {
 	enum csiphy_cfg_type_t cfgtype;
@@ -279,6 +341,12 @@ struct msm_flash_cfg_data_t32 {
 
 #define VIDIOC_MSM_SENSOR_INIT_CFG32 \
 	_IOWR('V', BASE_VIDIOC_PRIVATE + 10, struct sensor_init_cfg_data32)
+
+#define VIDIOC_MSM_NUBIA_SENSOR_INIT_CFG32 \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 10, struct msm_nubia_sensor_init_cfg32)
+
+#define VIDIOC_MSM_NUBIA_SENSOR_CFG32 \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 1, struct msm_nubia_sensor_cfg32)
 
 #define VIDIOC_MSM_CSIPHY_IO_CFG32 \
 	_IOWR('V', BASE_VIDIOC_PRIVATE + 4, struct csiphy_cfg_data32)

@@ -113,6 +113,27 @@ static void msm_actuator_parse_i2c_params(struct msm_actuator_ctrl_t *a_ctrl,
 	write_arr = a_ctrl->reg_tbl;
 	i2c_tbl = a_ctrl->i2c_reg_tbl;
 
+	/* AK7371 expects the DAC high byte before the low byte. */
+	if (a_ctrl->is_ak7371 && size == 2) {
+		unsigned int index = a_ctrl->i2c_tbl_index;
+		u16 dac = next_lens_position;
+
+		if (index >= a_ctrl->total_steps ||
+		    write_arr[0].data_shift >= 16 || write_arr[1].data_shift >= 16) {
+			pr_err("invalid AK7371 write table\n");
+			return;
+		}
+
+		i2c_tbl[index].reg_addr = write_arr[0].reg_addr;
+		i2c_tbl[index].reg_data = ((u32)dac << write_arr[0].data_shift) >> 8 & 0xff;
+		i2c_tbl[index].delay = delay;
+		i2c_tbl[index + 1].reg_addr = write_arr[1].reg_addr;
+		i2c_tbl[index + 1].reg_data = ((u32)dac << write_arr[1].data_shift) & 0xff;
+		i2c_tbl[index + 1].delay = delay;
+		a_ctrl->i2c_tbl_index += 2;
+		return;
+	}
+
 	for (i = 0; i < size; i++) {
 		if (write_arr[i].reg_write_type == MSM_ACTUATOR_WRITE_DAC) {
 			value = (next_lens_position <<
@@ -828,6 +849,9 @@ static int32_t msm_actuator_park_lens(struct msm_actuator_ctrl_t *a_ctrl)
 	int32_t rc = 0;
 	uint16_t next_lens_pos = 0;
 	struct msm_camera_i2c_reg_setting reg_setting;
+
+	if (a_ctrl->is_ak7371)
+		return 0;
 
 	a_ctrl->i2c_tbl_index = 0;
 	if ((a_ctrl->curr_step_pos > a_ctrl->total_steps) ||
@@ -1639,6 +1663,40 @@ static long msm_actuator_subdev_ioctl(struct v4l2_subdev *sd,
 }
 
 #ifdef CONFIG_COMPAT
+static int msm_actuator_nubia_set_position(struct msm_actuator_ctrl_t *ctrl,
+					  struct msm_nubia_actuator_cfg32 *cfg)
+{
+	struct msm_actuator_set_position_t position = cfg->data.cfg.setpos;
+	unsigned int i;
+	int ret = -EINVAL;
+
+	if (!position.number_of_steps ||
+	    position.number_of_steps > ARRAY_SIZE(position.pos))
+		return -EINVAL;
+
+	mutex_lock(ctrl->actuator_mutex);
+	if (!ctrl->func_tbl || !ctrl->func_tbl->actuator_set_position)
+		goto out;
+
+	if (!cfg->use_dac_value) {
+		if (!ctrl->step_position_table)
+			goto out;
+
+		for (i = 0; i < position.number_of_steps; i++) {
+			if (position.pos[i] > ctrl->total_steps)
+				goto out;
+			position.pos[i] = ctrl->step_position_table[position.pos[i]];
+		}
+	}
+
+	ret = ctrl->func_tbl->actuator_set_position(ctrl, &position);
+	if (!ret)
+		cfg->dac_output = position.pos[position.number_of_steps - 1];
+out:
+	mutex_unlock(ctrl->actuator_mutex);
+	return ret;
+}
+
 static long msm_actuator_subdev_do_ioctl(
 	struct file *file, unsigned int cmd, void *arg)
 {
@@ -1649,6 +1707,27 @@ static long msm_actuator_subdev_do_ioctl(
 	struct msm_actuator_cfg_data actuator_data;
 	void *parg = arg;
 	long rc;
+
+	if (cmd == VIDIOC_MSM_NUBIA_ACTUATOR_CFG32 &&
+	    msm_camera_has_nubia_abi()) {
+		struct msm_actuator_ctrl_t *ctrl = v4l2_get_subdevdata(sd);
+
+		if (!ctrl)
+			return -EINVAL;
+
+		if (u32->cfgtype == MSM_NUBIA_CFG_SET_ACTUATOR_NAME) {
+			const char *name = (const char *)&u32->cfg;
+
+			mutex_lock(ctrl->actuator_mutex);
+			ctrl->is_ak7371 = !strncmp(name, "ak7371", 6);
+			mutex_unlock(ctrl->actuator_mutex);
+			return 0;
+		}
+		if (u32->cfgtype == CFG_SET_POSITION)
+			return msm_actuator_nubia_set_position(ctrl, arg);
+
+		cmd = VIDIOC_MSM_ACTUATOR_CFG32;
+	}
 
 	switch (cmd) {
 	case VIDIOC_MSM_ACTUATOR_CFG32:
@@ -1751,6 +1830,7 @@ static long msm_actuator_subdev_do_ioctl(
 			actuator_data.is_af_supported = u32->is_af_supported;
 			memcpy(&actuator_data.cfg.setpos, &(u32->cfg.setpos),
 				sizeof(struct msm_actuator_set_position_t));
+			parg = &actuator_data;
 			break;
 		default:
 			actuator_data.cfgtype = u32->cfgtype;
@@ -1771,6 +1851,12 @@ static long msm_actuator_subdev_do_ioctl(
 
 		switch (u32->cfgtype) {
 
+		case CFG_GET_ACTUATOR_INFO:
+			if (!rc) {
+				u32->is_af_supported = actuator_data.is_af_supported;
+				u32->cfg.cam_name = actuator_data.cfg.cam_name;
+			}
+			break;
 		case CFG_SET_DEFAULT_FOCUS:
 		case CFG_MOVE_FOCUS:
 			u32->cfg.move.curr_lens_pos =

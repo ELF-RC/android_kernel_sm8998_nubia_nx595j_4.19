@@ -428,7 +428,7 @@ static int32_t msm_sensor_fill_ois_subdevid_by_name(
 
 static int32_t msm_sensor_fill_slave_info_init_params(
 	struct msm_camera_sensor_slave_info *slave_info,
-	struct msm_sensor_info_t *sensor_info)
+	struct msm_sensor_info_t *sensor_info, enum camb_position_t invalid)
 {
 	struct msm_sensor_init_params *sensor_init_params;
 
@@ -436,7 +436,7 @@ static int32_t msm_sensor_fill_slave_info_init_params(
 		return -EINVAL;
 
 	sensor_init_params = &slave_info->sensor_init_params;
-	if (sensor_init_params->position != INVALID_CAMERA_B)
+	if (sensor_init_params->position != invalid)
 		sensor_info->position =
 			sensor_init_params->position;
 
@@ -455,9 +455,9 @@ static int32_t msm_sensor_fill_slave_info_init_params(
 
 
 static int32_t msm_sensor_validate_slave_info(
-	struct msm_sensor_info_t *sensor_info)
+	struct msm_sensor_info_t *sensor_info, enum camb_position_t invalid)
 {
-	if (sensor_info->position == INVALID_CAMERA_B) {
+	if (sensor_info->position == invalid) {
 		sensor_info->position = BACK_CAMERA_B;
 		CDBG("%s:%d Set default sensor position\n",
 			__func__, __LINE__);
@@ -505,59 +505,23 @@ static int32_t msm_sensor_get_pw_settings_compat(
 }
 #endif
 
-static int32_t msm_sensor_create_pd_settings(void *setting,
-	struct msm_sensor_power_setting *pd, uint32_t size_down,
-	struct msm_sensor_power_setting *pu)
-{
-	int32_t rc = 0;
-	int c, end;
-	struct msm_sensor_power_setting pd_tmp;
-
-	pr_err("Generating power_down_setting\n");
-
-#ifdef CONFIG_COMPAT
-	if (is_compat_task()) {
-		rc = msm_sensor_get_pw_settings_compat(
-			pd, pu, size_down);
-		if (rc < 0) {
-			pr_err("failed\n");
-			return -EFAULT;
-		}
-	} else
-#endif
-	{
-		if (copy_from_user(
-			pd, (void __user *)pu, sizeof(*pd) * size_down)) {
-			pr_err("failed: copy_from_user\n");
-			return -EFAULT;
-		}
-	}
-	/* reverse */
-	end = size_down - 1;
-	for (c = 0; c < size_down/2; c++) {
-		pd_tmp = pd[c];
-		pd[c] = pd[end];
-		pd[end] = pd_tmp;
-		end--;
-	}
-	return rc;
-}
-
-static int32_t msm_sensor_get_power_down_settings(void *setting,
+static int32_t msm_sensor_get_power_down_settings(
 	struct msm_camera_sensor_slave_info *slave_info,
-	struct msm_camera_power_ctrl_t *power_info)
+	struct msm_camera_power_ctrl_t *power_info, unsigned int max_settings)
 {
 	int32_t rc = 0;
+	struct msm_sensor_power_setting *down =
+		slave_info->power_setting_array.power_down_setting;
 	uint16_t size_down = 0;
 	uint16_t i = 0;
 	struct msm_sensor_power_setting *pd = NULL;
 
 	/* DOWN */
 	size_down = slave_info->power_setting_array.size_down;
-	if (!size_down || size_down > MAX_POWER_CONFIG)
-		size_down = slave_info->power_setting_array.size;
+	if (!down || !size_down || size_down > max_settings)
+		size_down = power_info->power_setting_size;
 	/* Validate size_down */
-	if (size_down > MAX_POWER_CONFIG) {
+	if (size_down > max_settings) {
 		pr_err("failed: invalid size_down %d\n", size_down);
 		return -EINVAL;
 	}
@@ -566,36 +530,25 @@ static int32_t msm_sensor_get_power_down_settings(void *setting,
 	if (!pd)
 		return -EFAULT;
 
-	if (slave_info->power_setting_array.power_down_setting) {
+	if (down) {
 #ifdef CONFIG_COMPAT
 		if (is_compat_task()) {
-			rc = msm_sensor_get_pw_settings_compat(
-				pd, slave_info->power_setting_array
-				.power_down_setting, size_down);
-			if (rc < 0) {
-				pr_err("failed\n");
-				kfree(pd);
-				return -EFAULT;
-			}
+			rc = msm_sensor_get_pw_settings_compat(pd, down,
+							       size_down);
 		} else
 #endif
-			if (copy_from_user(pd,
-				(void __user *)slave_info->power_setting_array
-				.power_down_setting,
-				sizeof(*pd) * size_down)) {
-				pr_err("failed: copy_from_user\n");
-				kfree(pd);
-				return -EFAULT;
-			}
-	} else {
+			if (copy_from_user(pd, (void __user *)down,
+					   sizeof(*pd) * size_down))
+				rc = -EFAULT;
 
-		rc = msm_sensor_create_pd_settings(setting, pd, size_down,
-			slave_info->power_setting_array.power_setting);
 		if (rc < 0) {
 			pr_err("failed\n");
 			kfree(pd);
-			return -EFAULT;
+			return rc;
 		}
+	} else {
+		for (i = 0; i < size_down; i++)
+			pd[i] = power_info->power_setting[size_down - 1 - i];
 	}
 
 	/* Fill power down setting and power down setting size */
@@ -611,9 +564,9 @@ static int32_t msm_sensor_get_power_down_settings(void *setting,
 	return rc;
 }
 
-static int32_t msm_sensor_get_power_up_settings(void *setting,
+static int32_t msm_sensor_get_power_up_settings(
 	struct msm_camera_sensor_slave_info *slave_info,
-	struct msm_camera_power_ctrl_t *power_info)
+	struct msm_camera_power_ctrl_t *power_info, unsigned int max_settings)
 {
 	int32_t rc = 0;
 	uint16_t size = 0;
@@ -623,7 +576,7 @@ static int32_t msm_sensor_get_power_up_settings(void *setting,
 	size = slave_info->power_setting_array.size;
 
 	/* Validate size */
-	if ((size == 0) || (size > MAX_POWER_CONFIG)) {
+	if (!size || size > max_settings) {
 		pr_err("failed: invalid power_setting size_up = %d\n", size);
 		return -EINVAL;
 	}
@@ -671,26 +624,88 @@ static int32_t msm_sensor_get_power_up_settings(void *setting,
 	return rc;
 }
 
-static int32_t msm_sensor_get_power_settings(void *setting,
+static int32_t msm_sensor_get_power_settings(
 	struct msm_camera_sensor_slave_info *slave_info,
-	struct msm_camera_power_ctrl_t *power_info)
+	struct msm_camera_power_ctrl_t *power_info, unsigned int max_settings)
 {
 	int32_t rc = 0;
 
-	rc = msm_sensor_get_power_up_settings(setting, slave_info, power_info);
+	rc = msm_sensor_get_power_up_settings(slave_info, power_info,
+					      max_settings);
 	if (rc < 0) {
 		pr_err("failed\n");
 		return -EINVAL;
 	}
 
-	rc = msm_sensor_get_power_down_settings(setting, slave_info,
-		power_info);
+	rc = msm_sensor_get_power_down_settings(slave_info,
+		power_info, max_settings);
 	if (rc < 0) {
 		pr_err("failed\n");
+		kfree(power_info->power_setting);
+		power_info->power_setting = NULL;
+		power_info->power_setting_size = 0;
 		return -EINVAL;
 	}
 	return rc;
 }
+
+#ifdef CONFIG_COMPAT
+static int msm_sensor_copy_slave_info32(
+	struct msm_camera_sensor_slave_info *info, void __user *setting,
+	bool nubia)
+{
+	const struct msm_camera_sensor_slave_info32_header *header;
+	const struct msm_camera_sensor_slave_info32_tail *tail;
+	struct msm_sensor_power_setting_array *power = &info->power_setting_array;
+	void *data;
+
+	if (nubia) {
+		struct msm_nubia_sensor_slave_info32 *cfg;
+
+		cfg = memdup_user(setting, sizeof(*cfg));
+		if (IS_ERR(cfg))
+			return PTR_ERR(cfg);
+		data = cfg;
+		header = &cfg->header;
+		tail = &cfg->tail;
+		power->size = cfg->power_setting_array.size;
+		power->size_down = cfg->power_setting_array.size_down;
+		power->power_setting = compat_ptr(cfg->power_setting_array.power_setting);
+		power->power_down_setting =
+			compat_ptr(cfg->power_setting_array.power_down_setting);
+	} else {
+		struct msm_camera_sensor_slave_info32 *cfg;
+
+		cfg = memdup_user(setting, sizeof(*cfg));
+		if (IS_ERR(cfg))
+			return PTR_ERR(cfg);
+		data = cfg;
+		header = &cfg->header;
+		tail = &cfg->tail;
+		power->size = cfg->power_setting_array.size;
+		power->size_down = cfg->power_setting_array.size_down;
+		power->power_setting = compat_ptr(cfg->power_setting_array.power_setting);
+		power->power_down_setting =
+			compat_ptr(cfg->power_setting_array.power_down_setting);
+	}
+
+	memcpy(info->sensor_name, header->sensor_name, sizeof(info->sensor_name));
+	memcpy(info->eeprom_name, header->eeprom_name, sizeof(info->eeprom_name));
+	memcpy(info->actuator_name, header->actuator_name, sizeof(info->actuator_name));
+	memcpy(info->ois_name, header->ois_name, sizeof(info->ois_name));
+	memcpy(info->flash_name, header->flash_name, sizeof(info->flash_name));
+	info->camera_id = header->camera_id;
+	info->slave_addr = header->slave_addr;
+	info->i2c_freq_mode = header->i2c_freq_mode;
+	info->addr_type = header->addr_type;
+	info->sensor_id_info = header->sensor_id_info;
+	info->sensor_init_params = tail->sensor_init_params;
+	info->output_format = tail->output_format;
+	info->bypass_video_node_creation = !!tail->bypass_video_node_creation;
+	kfree(data);
+	return 0;
+}
+#endif
 
 static void msm_sensor_fill_sensor_info(struct msm_sensor_ctrl_t *s_ctrl,
 	struct msm_sensor_info_t *sensor_info, char *entity_name)
@@ -748,16 +763,19 @@ static int32_t msm_sensor_driver_is_special_support(
 
 /* static function definition */
 int32_t msm_sensor_driver_probe(void *setting,
-	struct msm_sensor_info_t *probed_info, char *entity_name)
+	struct msm_sensor_info_t *probed_info, char *entity_name, bool nubia)
 {
 	int32_t                              rc = 0;
 	struct msm_sensor_ctrl_t            *s_ctrl = NULL;
 	struct msm_camera_cci_client        *cci_client = NULL;
 	struct msm_camera_sensor_slave_info *slave_info = NULL;
 	struct msm_camera_slave_info        *camera_info = NULL;
+	struct msm_camera_power_ctrl_t      *power_info;
 
 	unsigned long                        mount_pos = 0;
 	uint32_t                             is_yuv;
+	unsigned int max_settings = MAX_POWER_CONFIG;
+	enum camb_position_t invalid = INVALID_CAMERA_B;
 
 	/* Validate input parameters */
 	if (!setting) {
@@ -771,68 +789,13 @@ int32_t msm_sensor_driver_probe(void *setting,
 		return -ENOMEM;
 #ifdef CONFIG_COMPAT
 	if (is_compat_task()) {
-		struct msm_camera_sensor_slave_info32 *slave_info32 =
-			kzalloc(sizeof(*slave_info32), GFP_KERNEL);
-		if (!slave_info32) {
-			pr_err("failed: no memory for slave_info32 %pK\n",
-				slave_info32);
-			rc = -ENOMEM;
+		rc = msm_sensor_copy_slave_info32(slave_info, setting, nubia);
+		if (rc)
 			goto free_slave_info;
+		if (nubia) {
+			max_settings = MSM_NUBIA_MAX_POWER_CONFIG;
+			invalid = MSM_NUBIA_INVALID_CAMERA_B;
 		}
-		if (copy_from_user(slave_info32, (void __user *)setting,
-			sizeof(*slave_info32))) {
-			pr_err("failed: copy_from_user\n");
-			rc = -EFAULT;
-			kfree(slave_info32);
-			goto free_slave_info;
-		}
-
-		strlcpy(slave_info->actuator_name, slave_info32->actuator_name,
-			sizeof(slave_info->actuator_name));
-
-		strlcpy(slave_info->eeprom_name, slave_info32->eeprom_name,
-			sizeof(slave_info->eeprom_name));
-
-		strlcpy(slave_info->sensor_name, slave_info32->sensor_name,
-			sizeof(slave_info->sensor_name));
-
-		strlcpy(slave_info->ois_name, slave_info32->ois_name,
-			sizeof(slave_info->ois_name));
-
-		strlcpy(slave_info->flash_name, slave_info32->flash_name,
-			sizeof(slave_info->flash_name));
-
-		slave_info->addr_type = slave_info32->addr_type;
-		slave_info->camera_id = slave_info32->camera_id;
-
-		slave_info->i2c_freq_mode = slave_info32->i2c_freq_mode;
-		slave_info->sensor_id_info = slave_info32->sensor_id_info;
-
-		slave_info->slave_addr = slave_info32->slave_addr;
-		slave_info->power_setting_array.size =
-			slave_info32->power_setting_array.size;
-		slave_info->power_setting_array.size_down =
-			slave_info32->power_setting_array.size_down;
-		slave_info->power_setting_array.size_down =
-			slave_info32->power_setting_array.size_down;
-
-		slave_info->power_setting_array.power_down_setting =
-			(struct msm_sensor_power_setting *)
-			(compat_ptr(
-			slave_info32->power_setting_array.power_down_setting));
-
-		slave_info->power_setting_array.power_setting =
-			(struct msm_sensor_power_setting *)
-			(compat_ptr(
-			slave_info32->power_setting_array.power_setting));
-
-		slave_info->sensor_init_params =
-			slave_info32->sensor_init_params;
-		slave_info->output_format =
-			slave_info32->output_format;
-		slave_info->bypass_video_node_creation =
-			!!slave_info32->bypass_video_node_creation;
-		kfree(slave_info32);
 	} else
 #endif
 	{
@@ -844,17 +807,12 @@ int32_t msm_sensor_driver_probe(void *setting,
 		}
 	}
 
-	if (strlen(slave_info->sensor_name) >= MAX_SENSOR_NAME ||
-		strlen(slave_info->eeprom_name) >= MAX_SENSOR_NAME ||
-		strlen(slave_info->actuator_name) >= MAX_SENSOR_NAME ||
-		strlen(slave_info->ois_name) >= MAX_SENSOR_NAME) {
-		pr_err("failed: name len greater than 32.\n");
-		pr_err("sensor name len:%zu, eeprom name len: %zu.\n",
-			strlen(slave_info->sensor_name),
-			strlen(slave_info->eeprom_name));
-		pr_err("actuator name len: %zu, ois name len:%zu.\n",
-			strlen(slave_info->actuator_name),
-			strlen(slave_info->ois_name));
+	if (!memchr(slave_info->sensor_name, 0, sizeof(slave_info->sensor_name)) ||
+	    !memchr(slave_info->eeprom_name, 0, sizeof(slave_info->eeprom_name)) ||
+	    !memchr(slave_info->actuator_name, 0, sizeof(slave_info->actuator_name)) ||
+	    !memchr(slave_info->ois_name, 0, sizeof(slave_info->ois_name)) ||
+	    !memchr(slave_info->flash_name, 0, sizeof(slave_info->flash_name))) {
+		pr_err("failed: unterminated camera component name\n");
 		rc = -EINVAL;
 		goto free_slave_info;
 	}
@@ -930,14 +888,14 @@ int32_t msm_sensor_driver_probe(void *setting,
 		goto free_slave_info;
 	}
 
+	power_info = &s_ctrl->sensordata->power_info;
 	if (slave_info->power_setting_array.size == 0 &&
 		slave_info->slave_addr == 0) {
 		s_ctrl->is_csid_tg_mode = 1;
 		goto CSID_TG;
 	}
 
-	rc = msm_sensor_get_power_settings(setting, slave_info,
-		&s_ctrl->sensordata->power_info);
+	rc = msm_sensor_get_power_settings(slave_info, power_info, max_settings);
 	if (rc < 0) {
 		pr_err("failed\n");
 		goto free_slave_info;
@@ -945,8 +903,10 @@ int32_t msm_sensor_driver_probe(void *setting,
 
 
 	camera_info = kzalloc(sizeof(struct msm_camera_slave_info), GFP_KERNEL);
-	if (!camera_info)
-		goto free_slave_info;
+	if (!camera_info) {
+		rc = -ENOMEM;
+		goto free_power_settings;
+	}
 
 	s_ctrl->sensordata->slave_info = camera_info;
 
@@ -1079,12 +1039,13 @@ CSID_TG:
 
 	rc = msm_sensor_fill_slave_info_init_params(
 		slave_info,
-		s_ctrl->sensordata->sensor_info);
+		s_ctrl->sensordata->sensor_info, invalid);
 	if (rc < 0) {
 		pr_err("%s Fill slave info failed\n", slave_info->sensor_name);
 		goto free_camera_info;
 	}
-	rc = msm_sensor_validate_slave_info(s_ctrl->sensordata->sensor_info);
+	rc = msm_sensor_validate_slave_info(s_ctrl->sensordata->sensor_info,
+					    invalid);
 	if (rc < 0) {
 		pr_err("%s Validate slave info failed\n",
 			slave_info->sensor_name);
@@ -1114,7 +1075,21 @@ CSID_TG:
 camera_power_down:
 	s_ctrl->func_tbl->sensor_power_down(s_ctrl);
 free_camera_info:
+	s_ctrl->sensordata->slave_info = NULL;
+	s_ctrl->sensordata->sensor_name = NULL;
+	s_ctrl->sensordata->eeprom_name = NULL;
+	s_ctrl->sensordata->actuator_name = NULL;
+	s_ctrl->sensordata->ois_name = NULL;
+	s_ctrl->sensordata->flash_name = NULL;
 	kfree(camera_info);
+free_power_settings:
+	s_ctrl->is_csid_tg_mode = 0;
+	kfree(power_info->power_down_setting);
+	kfree(power_info->power_setting);
+	power_info->power_down_setting = NULL;
+	power_info->power_setting = NULL;
+	power_info->power_down_setting_size = 0;
+	power_info->power_setting_size = 0;
 free_slave_info:
 	kfree(slave_info);
 	return rc;
