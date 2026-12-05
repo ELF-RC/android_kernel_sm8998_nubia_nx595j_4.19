@@ -7,6 +7,7 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/leds.h>
 #include <linux/module.h>
@@ -18,10 +19,14 @@
 #include <linux/pwm.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #define TRILED_REG_TYPE			0x04
 #define TRILED_REG_SUBTYPE		0x05
+#define TRILED_REG_SRC_SEL		0x45
 #define TRILED_REG_EN_CTL		0x46
+#define TRILED_SRC_MASK			GENMASK(1, 0)
+#define TRILED_SRC_VPH			1
 
 /* TRILED_REG_EN_CTL */
 #define TRILED_EN_CTL_MASK		GENMASK(7, 5)
@@ -36,10 +41,48 @@
 
 #define PWM_PERIOD_DEFAULT_NS		1000000
 
+#define NUBIA_RED			0x30
+#define NUBIA_GREEN			0x40
+#define NUBIA_UNUSED_OUTPUT		0x10
+#define NUBIA_RAMP_ENTRIES		21
+#define NUBIA_MAX_FADE_CODE		5
+
+enum nubia_led_mode {
+	NUBIA_LED_CLOSED = 0,
+	NUBIA_LED_ON = 1,
+	NUBIA_LED_OFF = 2,
+	NUBIA_LED_AUTO = 3,
+	NUBIA_LED_ONCE = 6,
+	NUBIA_LED_CUSTOM = 7,
+};
+
+struct nubia_led_channel {
+	struct qpnp_led_dev *led;
+	struct delayed_work stop;
+	unsigned long expires;
+	bool once;
+	u64 duty[NUBIA_RAMP_ENTRIES];
+	/* The PWM core installs a pattern when its pointer changes. */
+	struct pwm_output_pattern patterns[2];
+};
+
+struct nubia_led_settings {
+	struct mutex lock;
+	struct qpnp_led_dev *outputs[2];
+	unsigned int channel;
+	unsigned int min_grade;
+	unsigned int max_grade;
+	unsigned int fade;
+	unsigned int hold_on;
+	unsigned int hold_off;
+	unsigned int mode;
+};
+
 struct pwm_setting {
 	u64	pre_period_ns;
 	u64	period_ns;
 	u64	duty_ns;
+	struct pwm_output_pattern *pattern;
 };
 
 struct led_setting {
@@ -59,6 +102,7 @@ struct qpnp_led_dev {
 	struct mutex		lock;
 	const char		*label;
 	const char		*default_trigger;
+	struct nubia_led_channel *nubia;
 	u8			id;
 	bool			blinking;
 	bool			breathing;
@@ -69,6 +113,7 @@ struct qpnp_tri_led_chip {
 	struct regmap		*regmap;
 	struct qpnp_led_dev	*leds;
 	struct nvmem_device	*pbs_nvmem;
+	struct nubia_led_settings *nubia;
 	struct mutex		bus_lock;
 	int			num_leds;
 	u16			reg_base;
@@ -119,8 +164,7 @@ static int __tri_led_config_pwm(struct qpnp_led_dev *led,
 	pstate.duty_cycle = pwm->duty_ns;
 	pstate.output_type = led->led_setting.breath ?
 		PWM_OUTPUT_MODULATED : PWM_OUTPUT_FIXED;
-	/* Use default pattern in PWM device */
-	pstate.output_pattern = NULL;
+	pstate.output_pattern = led->led_setting.breath ? pwm->pattern : NULL;
 	rc = pwm_apply_state(led->pwm_dev, &pstate);
 
 	if (rc < 0)
@@ -267,6 +311,14 @@ static int qpnp_tri_led_set(struct qpnp_led_dev *led)
 	return rc;
 }
 
+static void nubia_led_cancel_once(struct qpnp_led_dev *led)
+{
+	if (!led->nubia)
+		return;
+	led->nubia->once = false;
+	cancel_delayed_work(&led->nubia->stop);
+}
+
 static int qpnp_tri_led_set_brightness(struct led_classdev *led_cdev,
 		enum led_brightness brightness)
 {
@@ -275,6 +327,7 @@ static int qpnp_tri_led_set_brightness(struct led_classdev *led_cdev,
 	int rc = 0;
 
 	mutex_lock(&led->lock);
+	nubia_led_cancel_once(led);
 	if (brightness > LED_FULL)
 		brightness = LED_FULL;
 
@@ -318,6 +371,7 @@ static int qpnp_tri_led_set_blink(struct led_classdev *led_cdev,
 	cancel_work_sync(&led_cdev->set_brightness_work);
 
 	mutex_lock(&led->lock);
+	nubia_led_cancel_once(led);
 	if (led->blinking && *on_ms == led->led_setting.on_ms &&
 			*off_ms == led->led_setting.off_ms) {
 		dev_dbg(led_cdev->dev, "Ignore, on/off setting is not changed: on %lums, off %lums\n",
@@ -350,6 +404,272 @@ static int qpnp_tri_led_set_blink(struct led_classdev *led_cdev,
 	return rc;
 }
 
+static int nubia_led_set_steady(struct qpnp_led_dev *led, unsigned int grade)
+{
+	led->led_setting = (struct led_setting) { .brightness = grade };
+	led->pwm_setting.pattern = NULL;
+
+	return qpnp_tri_led_set(led);
+}
+
+static void nubia_led_stop(struct work_struct *work)
+{
+	struct nubia_led_channel *channel =
+		container_of(to_delayed_work(work), struct nubia_led_channel, stop);
+	struct qpnp_led_dev *led = channel->led;
+	unsigned long now;
+
+	mutex_lock(&led->lock);
+	if (channel->once) {
+		now = jiffies;
+		if (time_before(now, channel->expires)) {
+			mod_delayed_work(system_wq, &channel->stop,
+					 channel->expires - now);
+		} else {
+			channel->once = false;
+			nubia_led_set_steady(led, LED_OFF);
+		}
+	}
+	mutex_unlock(&led->lock);
+}
+
+static unsigned int nubia_fade_ms(unsigned int code)
+{
+	return code ? 400U << (code - 1) : 0;
+}
+
+static int nubia_led_breathe(struct qpnp_led_dev *led,
+			    unsigned int low, unsigned int high,
+			    unsigned int fade, unsigned int on,
+			    unsigned int off, bool once)
+{
+	struct nubia_led_channel *channel = led->nubia;
+	struct pwm_output_pattern *pattern;
+	struct pwm_state state;
+	u64 period = led->pwm_setting.pre_period_ns;
+	unsigned int step, i, level, elapsed, duration = fade * 2 + on + off;
+	int ret;
+
+	nubia_led_cancel_once(led);
+	if (!high || !duration)
+		return nubia_led_set_steady(led, high);
+
+	/* Set the carrier period and stop the old LUT before rewriting it. */
+	ret = nubia_led_set_steady(led, LED_OFF);
+	if (ret)
+		return ret;
+	pwm_get_state(led->pwm_dev, &state);
+	pattern = &channel->patterns[state.output_pattern == &channel->patterns[0]];
+	step = DIV_ROUND_UP(duration, NUBIA_RAMP_ENTRIES);
+	low = min(low, high);
+	for (i = 0; i < NUBIA_RAMP_ENTRIES; i++) {
+		elapsed = i * step;
+		if (elapsed < fade)
+			level = low + DIV_ROUND_CLOSEST((high - low) * elapsed, fade);
+		else if (elapsed < fade + on)
+			level = high;
+		else if (elapsed < 2 * fade + on)
+			level = low + DIV_ROUND_CLOSEST((high - low) *
+					(2 * fade + on - elapsed), fade);
+		else
+			level = low;
+		channel->duty[i] = DIV_ROUND_UP_ULL(period * level, LED_FULL);
+	}
+	pattern->duty_pattern = channel->duty;
+	pattern->num_entries = NUBIA_RAMP_ENTRIES;
+	pattern->cycles_per_duty =
+			DIV_ROUND_UP_ULL((u64)step * NSEC_PER_MSEC, period);
+
+	led->pwm_setting.pattern = pattern;
+	led->led_setting.brightness = high;
+	led->led_setting.breath = true;
+	ret = qpnp_tri_led_set(led);
+	if (ret) {
+		nubia_led_set_steady(led, LED_OFF);
+		return ret;
+	}
+	if (once) {
+		unsigned long delay = msecs_to_jiffies(step * NUBIA_RAMP_ENTRIES);
+
+		channel->once = true;
+		channel->expires = jiffies + delay;
+		mod_delayed_work(system_wq, &channel->stop, delay);
+	}
+	return 0;
+}
+
+static struct nubia_led_settings *nubia_led_get_settings(struct device *dev)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	struct qpnp_led_dev *led = container_of(cdev, struct qpnp_led_dev, cdev);
+
+	return led->chip->nubia;
+}
+
+static ssize_t outn_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+
+	return sprintf(buf, "%u\n", READ_ONCE(settings->channel));
+}
+
+static ssize_t outn_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+	unsigned int channel;
+	int ret = kstrtouint(buf, 10, &channel);
+
+	if (ret)
+		return ret;
+	if (channel != NUBIA_RED && channel != NUBIA_GREEN &&
+	    channel != NUBIA_UNUSED_OUTPUT)
+		return -EINVAL;
+	mutex_lock(&settings->lock);
+	settings->channel = channel;
+	mutex_unlock(&settings->lock);
+	return count;
+}
+
+static ssize_t grade_parameter_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+	ssize_t len;
+
+	mutex_lock(&settings->lock);
+	len = sprintf(buf, "%u %u\n", settings->min_grade, settings->max_grade);
+	mutex_unlock(&settings->lock);
+	return len;
+}
+
+static ssize_t grade_parameter_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+	unsigned int low, high;
+	char extra;
+
+	if (sscanf(buf, "%u %u %c", &low, &high, &extra) != 2 ||
+	    low > LED_FULL || high > LED_FULL)
+		return -EINVAL;
+	mutex_lock(&settings->lock);
+	settings->min_grade = low;
+	settings->max_grade = high;
+	mutex_unlock(&settings->lock);
+	return count;
+}
+
+static ssize_t fade_parameter_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+	ssize_t len;
+
+	mutex_lock(&settings->lock);
+	len = sprintf(buf, "%u %u %u\n", settings->fade, settings->hold_on,
+		      settings->hold_off);
+	mutex_unlock(&settings->lock);
+	return len;
+}
+
+static ssize_t fade_parameter_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+	unsigned int fade, on, off;
+	char extra;
+
+	if (sscanf(buf, "%u %u %u %c", &fade, &on, &off, &extra) != 3 ||
+	    max(fade, max(on, off)) > NUBIA_MAX_FADE_CODE)
+		return -EINVAL;
+	mutex_lock(&settings->lock);
+	settings->fade = fade;
+	settings->hold_on = on;
+	settings->hold_off = off;
+	mutex_unlock(&settings->lock);
+	return count;
+}
+
+static ssize_t blink_mode_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+
+	return sprintf(buf, "%u\n", READ_ONCE(settings->mode));
+}
+
+static ssize_t blink_mode_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct nubia_led_settings *settings = nubia_led_get_settings(dev);
+	struct qpnp_led_dev *led, *other;
+	unsigned int mode, grade, index;
+	int ret = kstrtouint(buf, 10, &mode);
+
+	if (ret)
+		return ret;
+	if (mode > NUBIA_LED_AUTO && mode != NUBIA_LED_ONCE &&
+	    mode != NUBIA_LED_CUSTOM)
+		return -EINVAL;
+	mutex_lock(&settings->lock);
+	/* The HAL also clears an output that is not wired on this board. */
+	if (settings->channel == NUBIA_UNUSED_OUTPUT)
+		goto out;
+	index = settings->channel == NUBIA_GREEN;
+	led = settings->outputs[index];
+	if (mode != NUBIA_LED_CLOSED && mode != NUBIA_LED_OFF) {
+		/* Keep the two colours exclusive on the Android interface. */
+		other = settings->outputs[!index];
+		cancel_work_sync(&other->cdev.set_brightness_work);
+		ret = qpnp_tri_led_set_brightness(&other->cdev, LED_OFF);
+		if (ret)
+			goto out;
+	}
+	cancel_work_sync(&led->cdev.set_brightness_work);
+	mutex_lock(&led->lock);
+	switch (mode) {
+	case NUBIA_LED_CLOSED:
+	case NUBIA_LED_OFF:
+		nubia_led_cancel_once(led);
+		ret = nubia_led_set_steady(led, LED_OFF);
+		break;
+	case NUBIA_LED_ON:
+		nubia_led_cancel_once(led);
+		grade = settings->min_grade;
+		if (grade)
+			grade = min(grade + 10, (unsigned int)LED_FULL);
+		ret = nubia_led_set_steady(led, grade);
+		break;
+	case NUBIA_LED_AUTO:
+		ret = nubia_led_breathe(led, settings->min_grade, 100,
+					nubia_fade_ms(3), 0, nubia_fade_ms(4),
+					false);
+		break;
+	case NUBIA_LED_ONCE:
+	case NUBIA_LED_CUSTOM:
+		grade = mode == NUBIA_LED_ONCE ? 70 : settings->max_grade;
+		ret = nubia_led_breathe(led, settings->min_grade, grade,
+					nubia_fade_ms(settings->fade),
+					nubia_fade_ms(settings->hold_on),
+					nubia_fade_ms(settings->hold_off),
+					mode == NUBIA_LED_ONCE);
+		break;
+	default:
+		ret = -EINVAL;
+	}
+	mutex_unlock(&led->lock);
+out:
+	if (!ret)
+		settings->mode = mode;
+	mutex_unlock(&settings->lock);
+	return ret ? ret : count;
+}
+
 static ssize_t breath_show(struct device *dev, struct device_attribute *attr,
 							char *buf)
 {
@@ -376,6 +696,16 @@ static ssize_t breath_store(struct device *dev, struct device_attribute *attr,
 	cancel_work_sync(&led_cdev->set_brightness_work);
 
 	mutex_lock(&led->lock);
+	if (led->nubia) {
+		if (breath)
+			rc = nubia_led_breathe(led, 0, LED_FULL, 1000, 0, 0, false);
+		else {
+			nubia_led_cancel_once(led);
+			if (led->breathing)
+				rc = nubia_led_set_steady(led, LED_OFF);
+		}
+		goto unlock;
+	}
 	if (led->breathing == breath)
 		goto unlock;
 
@@ -393,19 +723,109 @@ unlock:
 }
 
 static DEVICE_ATTR_RW(breath);
-static const struct attribute *breath_attrs[] = {
+static struct attribute *breath_attrs[] = {
 	&dev_attr_breath.attr,
 	NULL
 };
 
-static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
+static const struct attribute_group breath_group = {
+	.attrs = breath_attrs,
+};
+
+static const struct attribute_group *breath_groups[] = {
+	&breath_group,
+	NULL
+};
+
+static DEVICE_ATTR_RW(outn);
+static DEVICE_ATTR_RW(grade_parameter);
+static DEVICE_ATTR_RW(fade_parameter);
+static DEVICE_ATTR_RW(blink_mode);
+
+static struct attribute *nubia_led_attrs[] = {
+	&dev_attr_outn.attr,
+	&dev_attr_grade_parameter.attr,
+	&dev_attr_fade_parameter.attr,
+	&dev_attr_blink_mode.attr,
+	NULL
+};
+
+static const struct attribute_group nubia_led_group = {
+	.attrs = nubia_led_attrs,
+};
+
+static const struct attribute_group *nubia_led_groups[] = {
+	&breath_group,
+	&nubia_led_group,
+	NULL
+};
+
+static void nubia_led_cancel_work(void *data)
 {
+	struct nubia_led_channel *channel = data;
+
+	cancel_delayed_work_sync(&channel->stop);
+}
+
+static int nubia_led_init(struct qpnp_tri_led_chip *chip)
+{
+	struct nubia_led_settings *settings;
 	struct qpnp_led_dev *led;
-	int rc, i, j;
+	unsigned int i;
+	int ret;
+
+	if (chip->num_leds != 2)
+		return -EINVAL;
+	settings = devm_kzalloc(chip->dev, sizeof(*settings), GFP_KERNEL);
+	if (!settings)
+		return -ENOMEM;
+	mutex_init(&settings->lock);
+	settings->channel = NUBIA_RED;
+	settings->max_grade = 100;
+	settings->fade = 3;
+	settings->hold_off = 4;
+	chip->nubia = settings;
 
 	for (i = 0; i < chip->num_leds; i++) {
 		led = &chip->leds[i];
-		mutex_init(&led->lock);
+		if (led->id >= ARRAY_SIZE(settings->outputs) ||
+		    settings->outputs[led->id] ||
+		    !(pwm_get_output_type_supported(led->pwm_dev) & PWM_OUTPUT_MODULATED))
+			return -EINVAL;
+		led->nubia = devm_kzalloc(chip->dev, sizeof(*led->nubia), GFP_KERNEL);
+		if (!led->nubia)
+			return -ENOMEM;
+		led->nubia->led = led;
+		INIT_DELAYED_WORK(&led->nubia->stop, nubia_led_stop);
+		ret = devm_add_action_or_reset(chip->dev, nubia_led_cancel_work,
+					       led->nubia);
+		if (ret)
+			return ret;
+		settings->outputs[led->id] = led;
+	}
+
+	/* Select VPH as the indicator supply, as in the factory kernel. */
+	ret = qpnp_tri_led_masked_write(chip, TRILED_REG_EN_CTL,
+				       TRILED_EN_CTL_MASK, 0);
+	if (ret)
+		return ret;
+	return qpnp_tri_led_masked_write(chip, TRILED_REG_SRC_SEL,
+					TRILED_SRC_MASK, TRILED_SRC_VPH);
+}
+
+static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
+{
+	struct qpnp_led_dev *led;
+	int rc, i;
+
+	for (i = 0; i < chip->num_leds; i++)
+		mutex_init(&chip->leds[i].lock);
+	for (i = 0; i < chip->num_leds; i++) {
+		/* The compatibility files on red also operate on green. */
+		if (chip->nubia)
+			led = chip->nubia->outputs[chip->num_leds - 1 - i];
+		else
+			led = &chip->leds[i];
 		led->cdev.name = led->label;
 		led->cdev.max_brightness = LED_FULL;
 		led->cdev.brightness_set_blocking = qpnp_tri_led_set_brightness;
@@ -413,36 +833,20 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 		led->cdev.blink_set = qpnp_tri_led_set_blink;
 		led->cdev.default_trigger = led->default_trigger;
 		led->cdev.brightness = LED_OFF;
+		if (chip->nubia && led->id == 0)
+			led->cdev.groups = nubia_led_groups;
+		else if (pwm_get_output_type_supported(led->pwm_dev) & PWM_OUTPUT_MODULATED)
+			led->cdev.groups = breath_groups;
 
 		rc = devm_led_classdev_register(chip->dev, &led->cdev);
 		if (rc < 0) {
 			dev_err(chip->dev, "%s led class device registering failed, rc=%d\n",
 							led->label, rc);
-			goto err_out;
-		}
-
-		if (pwm_get_output_type_supported(led->pwm_dev)
-				& PWM_OUTPUT_MODULATED) {
-			rc = sysfs_create_files(&led->cdev.dev->kobj,
-					breath_attrs);
-			if (rc < 0) {
-				dev_err(chip->dev, "Create breath file for %s led failed, rc=%d\n",
-						led->label, rc);
-				goto err_out;
-			}
+			return rc;
 		}
 	}
 
 	return 0;
-
-err_out:
-	for (j = 0; j <= i; j++) {
-		if (j < i)
-			sysfs_remove_files(&chip->leds[j].cdev.dev->kobj,
-					breath_attrs);
-		mutex_destroy(&chip->leds[j].lock);
-	}
-	return rc;
 }
 
 static int qpnp_tri_led_hw_init(struct qpnp_tri_led_chip *chip)
@@ -590,38 +994,24 @@ static int qpnp_tri_led_probe(struct platform_device *pdev)
 	rc = qpnp_tri_led_hw_init(chip);
 	if (rc) {
 		dev_err(chip->dev, "HW initialization failed, rc=%d\n", rc);
-		goto destroy;
+		return rc;
 	}
 
-	dev_set_drvdata(chip->dev, chip);
+	if (of_device_is_compatible(chip->dev->of_node, "nubia,nx595j-tri-led")) {
+		rc = nubia_led_init(chip);
+		if (rc)
+			return rc;
+	}
+
 	rc = qpnp_tri_led_register(chip);
 	if (rc < 0) {
 		dev_err(chip->dev, "Registering LED class devices failed, rc=%d\n",
 								rc);
-		goto destroy;
+		return rc;
 	}
 
 	dev_dbg(chip->dev, "Tri-led module with subtype 0x%x is detected\n",
 					chip->subtype);
-	return 0;
-destroy:
-	mutex_destroy(&chip->bus_lock);
-	dev_set_drvdata(chip->dev, NULL);
-
-	return rc;
-}
-
-static int qpnp_tri_led_remove(struct platform_device *pdev)
-{
-	int i;
-	struct qpnp_tri_led_chip *chip = dev_get_drvdata(&pdev->dev);
-
-	mutex_destroy(&chip->bus_lock);
-	for (i = 0; i < chip->num_leds; i++) {
-		sysfs_remove_files(&chip->leds[i].cdev.dev->kobj, breath_attrs);
-		mutex_destroy(&chip->leds[i].lock);
-	}
-	dev_set_drvdata(chip->dev, NULL);
 	return 0;
 }
 
@@ -636,7 +1026,6 @@ static struct platform_driver qpnp_tri_led_driver = {
 		.of_match_table	= qpnp_tri_led_of_match,
 	},
 	.probe		= qpnp_tri_led_probe,
-	.remove		= qpnp_tri_led_remove,
 };
 module_platform_driver(qpnp_tri_led_driver);
 

@@ -1,31 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2014-2018, The Linux Foundation. All rights reserved. */
 
-/*
- * NX595J LED board overrides, following
- * arch/arm/boot/dts/qcom/nubia/NX595J/leds.dtsi in
- * android_kernel_sm8998_nubia_nx595j at
- * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
- *
- * The reference qpnp-pwm LPG nodes and the lpg mode, ramp, grade and
- * breathing properties are not copied because this tree drives the
- * RGB LEDs through the qti-tri-led driver, which has no consumers
- * for them. The trigger policy below still applies to the target
- * tri-led children.
- */
+&pmi8998_pwms {
+	/* pwm-lpg adds the LUT register offsets to the peripheral base. */
+	reg = <0xb100 0x700>, <0xb000 0x100>;
+
+	/* Dedicated LUT ranges let red and green run different ramps. */
+	lpg4 {
+		qcom,ramp-low-index = <21>;
+		qcom,ramp-high-index = <41>;
+		/delete-property/ qcom,ramp-pause-hi-count;
+		/delete-property/ qcom,ramp-pause-lo-count;
+		qcom,ramp-from-low-to-high;
+		qcom,ramp-pattern-repeat;
+	};
+
+	lpg5 {
+		/delete-property/ qcom,ramp-pause-hi-count;
+		/delete-property/ qcom,ramp-pause-lo-count;
+		qcom,ramp-from-low-to-high;
+		qcom,ramp-pattern-repeat;
+	};
+};
 
 &pmi8998_lsid1 {
 	qcom,leds@d000 {
-		red_led: red {
+		compatible = "nubia,nx595j-tri-led", "qcom,tri-led";
+
+		red {
+			label = "nubia_led";
 			/delete-property/ linux,default-trigger;
 		};
 
-		green_led: green {
+		green {
 			/delete-property/ linux,default-trigger;
 		};
 
-		blue_led: blue {
-			linux,default-trigger = "none";
+		blue {
+			status = "disabled";
 		};
 	};
 };

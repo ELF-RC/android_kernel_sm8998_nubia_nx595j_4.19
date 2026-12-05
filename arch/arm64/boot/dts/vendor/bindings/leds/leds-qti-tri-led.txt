@@ -6,7 +6,9 @@ Qualcomm Technologies, Inc. PMIC chips.
 - compatible:
 	Usage: required
 	Value type: <string>
-	Definition: Must be "qcom,tri-led".
+	Definition: Must be "qcom,tri-led". Use
+		"nubia,nx595j-tri-led", "qcom,tri-led" for the NX595J
+		red/green indicator with the Nubia lights HAL interface.
 
 - reg:
 	Usage: required
