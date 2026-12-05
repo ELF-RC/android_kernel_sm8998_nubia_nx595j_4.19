@@ -41,12 +41,30 @@
 static struct device_attribute power_supply_attrs[];
 
 static const char * const power_supply_type_text[] = {
-	"Unknown", "Battery", "UPS", "Mains", "USB",
-	"USB_DCP", "USB_CDP", "USB_ACA", "USB_C",
-	"USB_PD", "USB_PD_DRP", "BrickID",
-	"USB_HVDCP", "USB_HVDCP_3", "USB_HVDCP_3P5", "Wireless", "USB_FLOAT",
-	"BMS", "Parallel", "Main", "USB_C_UFP", "USB_C_DFP",
-	"Charge_Pump",
+	[POWER_SUPPLY_TYPE_UNKNOWN]	= "Unknown",
+	[POWER_SUPPLY_TYPE_BATTERY]	= "Battery",
+	[POWER_SUPPLY_TYPE_UPS]		= "UPS",
+	[POWER_SUPPLY_TYPE_MAINS]	= "Mains",
+	[POWER_SUPPLY_TYPE_USB]		= "USB",
+	[POWER_SUPPLY_TYPE_USB_DCP]	= "USB_DCP",
+	[POWER_SUPPLY_TYPE_USB_CDP]	= "USB_CDP",
+	[POWER_SUPPLY_TYPE_USB_ACA]	= "USB_ACA",
+	[POWER_SUPPLY_TYPE_USB_TYPE_C]	= "USB_C",
+	[POWER_SUPPLY_TYPE_USB_PD]	= "USB_PD",
+	[POWER_SUPPLY_TYPE_USB_PD_DRP]	= "USB_PD_DRP",
+	[POWER_SUPPLY_TYPE_APPLE_BRICK_ID] = "BrickID",
+	[POWER_SUPPLY_TYPE_USB_HVDCP]	= "USB_HVDCP",
+	[POWER_SUPPLY_TYPE_USB_HVDCP_3]	= "USB_HVDCP_3",
+	[POWER_SUPPLY_TYPE_USB_HVDCP_3P5] = "USB_HVDCP_3P5",
+	[POWER_SUPPLY_TYPE_WIRELESS]	= "Wireless",
+	[POWER_SUPPLY_TYPE_USB_FLOAT]	= "USB_FLOAT",
+	[POWER_SUPPLY_TYPE_BMS]		= "BMS",
+	[POWER_SUPPLY_TYPE_PARALLEL]	= "Parallel",
+	[POWER_SUPPLY_TYPE_MAIN]	= "Main",
+	[POWER_SUPPLY_TYPE_WIPOWER]	= "Wipower",
+	[POWER_SUPPLY_TYPE_UFP]		= "USB_C_UFP",
+	[POWER_SUPPLY_TYPE_DFP]		= "USB_C_DFP",
+	[POWER_SUPPLY_TYPE_CHARGE_PUMP]	= "Charge_Pump",
 };
 
 static const char * const power_supply_usb_type_text[] = {
