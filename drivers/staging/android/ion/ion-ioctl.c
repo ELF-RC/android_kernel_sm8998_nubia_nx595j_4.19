@@ -68,7 +68,8 @@ long ion_legacy_cache_ioctl(unsigned int cmd, ion_user_handle_t handle,
 {
 	struct dma_buf *dmabuf;
 	enum dma_data_direction direction;
-	int buffer_fd = fd >= 0 ? fd : handle;
+	/* A positive legacy handle takes precedence; it is an fd here. */
+	int buffer_fd = handle > 0 ? handle : fd;
 	int ret;
 
 	switch (cmd) {
@@ -94,11 +95,22 @@ long ion_legacy_cache_ioctl(unsigned int cmd, ion_user_handle_t handle,
 		goto out;
 	}
 
-	ret = dma_buf_begin_cpu_access_partial(dmabuf, direction, offset,
-					       length);
-	if (!ret)
-		ret = dma_buf_end_cpu_access_partial(dmabuf, direction, offset,
-						     length);
+	/*
+	 * Legacy gralloc requests cache maintenance for the entire buffer.
+	 * Use the scatterlist sync path for these requests, since ION's
+	 * partial sync path requires a single DMA segment.
+	 */
+	if (!offset && length == dmabuf->size) {
+		ret = dma_buf_begin_cpu_access(dmabuf, direction);
+		if (!ret)
+			ret = dma_buf_end_cpu_access(dmabuf, direction);
+	} else {
+		ret = dma_buf_begin_cpu_access_partial(dmabuf, direction,
+						       offset, length);
+		if (!ret)
+			ret = dma_buf_end_cpu_access_partial(dmabuf, direction,
+							     offset, length);
+	}
 out:
 	dma_buf_put(dmabuf);
 	return ret;
