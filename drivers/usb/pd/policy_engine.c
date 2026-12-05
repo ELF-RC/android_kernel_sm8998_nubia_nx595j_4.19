@@ -437,6 +437,7 @@ struct usbpd {
 
 	struct typec_capability	typec_caps;
 	struct typec_port	*typec_port;
+	struct device		*legacy_port;
 	struct typec_partner	*partner;
 	struct typec_partner_desc partner_desc;
 	struct usb_pd_identity	partner_identity;
@@ -509,6 +510,12 @@ static void handle_state_prs_snk_src_source_on(struct usbpd *pd,
 	struct rx_msg *rx_msg);
 
 static const struct usbpd_state_handler state_handlers[];
+
+static void usbpd_notify_legacy_port(struct usbpd *pd)
+{
+	if (pd->legacy_port && device_is_registered(pd->legacy_port))
+		kobject_uevent(&pd->legacy_port->kobj, KOBJ_CHANGE);
+}
 
 enum plug_orientation usbpd_get_plug_orientation(struct usbpd *pd)
 {
@@ -611,6 +618,7 @@ static void start_usb_peripheral_work(struct work_struct *w)
 		pd->partner = typec_register_partner(pd->typec_port,
 				&pd->partner_desc);
 	}
+	usbpd_notify_legacy_port(pd);
 }
 
 static void restart_usb_host_work(struct work_struct *w)
@@ -1949,6 +1957,7 @@ static void dr_swap(struct usbpd *pd)
 		usbpd_send_svdm(pd, USBPD_SID, USBPD_SVDM_DISCOVER_IDENTITY,
 				SVDM_CMD_TYPE_INITIATOR, 0, NULL, 0);
 	}
+	usbpd_notify_legacy_port(pd);
 }
 
 
@@ -2189,6 +2198,7 @@ static void enter_state_src_startup(struct usbpd *pd)
 	}
 
 	typec_set_pwr_role(pd->typec_port, TYPEC_SOURCE);
+	usbpd_notify_legacy_port(pd);
 	if (!pd->partner) {
 		typec_set_pwr_opmode(pd->typec_port, TYPEC_PWR_MODE_1_5A);
 		memset(&pd->partner_identity, 0, sizeof(pd->partner_identity));
@@ -2426,6 +2436,7 @@ static void enter_state_src_ready(struct usbpd *pd)
 	kobject_uevent(&pd->dev.kobj, KOBJ_CHANGE);
 	complete(&pd->is_ready);
 	typec_set_pwr_opmode(pd->typec_port, TYPEC_PWR_MODE_PD);
+	usbpd_notify_legacy_port(pd);
 }
 
 static void handle_state_src_ready(struct usbpd *pd, struct rx_msg *rx_msg)
@@ -2634,6 +2645,7 @@ static void enter_state_snk_startup(struct usbpd *pd)
 	}
 
 	typec_set_pwr_role(pd->typec_port, TYPEC_SINK);
+	usbpd_notify_legacy_port(pd);
 	if (!pd->partner) {
 		typec_set_pwr_opmode(pd->typec_port,
 			pd->typec_mode - POWER_SUPPLY_TYPEC_SOURCE_DEFAULT);
@@ -2897,6 +2909,7 @@ static void enter_state_snk_ready(struct usbpd *pd)
 	kobject_uevent(&pd->dev.kobj, KOBJ_CHANGE);
 	complete(&pd->is_ready);
 	typec_set_pwr_opmode(pd->typec_port, TYPEC_PWR_MODE_PD);
+	usbpd_notify_legacy_port(pd);
 }
 
 static bool handle_ctrl_snk_ready(struct usbpd *pd, struct rx_msg *rx_msg)
@@ -3553,6 +3566,7 @@ static void handle_disconnect(struct usbpd *pd)
 	kobject_uevent(&pd->dev.kobj, KOBJ_CHANGE);
 	typec_unregister_partner(pd->partner);
 	pd->partner = NULL;
+	usbpd_notify_legacy_port(pd);
 
 	if (pd->has_dp) {
 		pd->has_dp = false;
@@ -4045,6 +4059,125 @@ reset_drp:
 
 	return -ETIMEDOUT;
 }
+
+/*
+ * The older Android USB port HAL enumerates dual_role_usb. Keep its view
+ * backed by the same state and role transitions as the Type-C class.
+ */
+static struct class usbpd_legacy_class = {
+	.name = "dual_role_usb",
+	.owner = THIS_MODULE,
+};
+
+static ssize_t supported_modes_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "ufp dfp\n");
+}
+static DEVICE_ATTR_RO(supported_modes);
+
+static ssize_t mode_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct usbpd *pd = dev_get_drvdata(dev);
+	enum data_role role = READ_ONCE(pd->current_dr);
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			role == DR_UFP ? "ufp" : role == DR_DFP ? "dfp" : "none");
+}
+
+static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct usbpd *pd = dev_get_drvdata(dev);
+	enum typec_port_type type;
+	int ret;
+
+	if (sysfs_streq(buf, "ufp"))
+		type = TYPEC_PORT_SNK;
+	else if (sysfs_streq(buf, "dfp"))
+		type = TYPEC_PORT_SRC;
+	else
+		return -EINVAL;
+
+	if (READ_ONCE(pd->current_dr) == DR_NONE)
+		return -ENOTCONN;
+
+	ret = usbpd_typec_port_type_set(&pd->typec_caps, type);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(mode);
+
+static ssize_t data_role_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct usbpd *pd = dev_get_drvdata(dev);
+	enum data_role role = READ_ONCE(pd->current_dr);
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			role == DR_UFP ? "device" : role == DR_DFP ? "host" : "none");
+}
+
+static ssize_t data_role_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct usbpd *pd = dev_get_drvdata(dev);
+	enum typec_data_role role;
+	int ret;
+
+	if (sysfs_streq(buf, "device"))
+		role = TYPEC_DEVICE;
+	else if (sysfs_streq(buf, "host"))
+		role = TYPEC_HOST;
+	else
+		return -EINVAL;
+	if (!READ_ONCE(pd->in_explicit_contract))
+		return -EOPNOTSUPP;
+
+	ret = usbpd_typec_dr_set(&pd->typec_caps, role);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(data_role);
+
+static ssize_t power_role_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct usbpd *pd = dev_get_drvdata(dev);
+	enum power_role role = READ_ONCE(pd->current_pr);
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			role == PR_SINK ? "sink" : role == PR_SRC ? "source" : "none");
+}
+
+static ssize_t power_role_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct usbpd *pd = dev_get_drvdata(dev);
+	enum typec_role role;
+	int ret;
+
+	if (sysfs_streq(buf, "sink"))
+		role = TYPEC_SINK;
+	else if (sysfs_streq(buf, "source"))
+		role = TYPEC_SOURCE;
+	else
+		return -EINVAL;
+	if (!READ_ONCE(pd->in_explicit_contract))
+		return -EOPNOTSUPP;
+
+	ret = usbpd_typec_pr_set(&pd->typec_caps, role);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(power_role);
+
+static struct attribute *usbpd_legacy_attrs[] = {
+	&dev_attr_supported_modes.attr,
+	&dev_attr_mode.attr,
+	&dev_attr_data_role.attr,
+	&dev_attr_power_role.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(usbpd_legacy);
 
 static int usbpd_uevent(struct device *dev, struct kobj_uevent_env *env)
 {
@@ -4858,8 +4991,19 @@ struct usbpd *usbpd_create(struct device *parent)
 	if (ret != POWER_SUPPLY_CONNECTOR_MICRO_USB) {
 		pd->typec_port = typec_register_port(parent, &pd->typec_caps);
 		if (IS_ERR(pd->typec_port)) {
+			ret = PTR_ERR(pd->typec_port);
 			usbpd_err(&pd->dev, "could not register typec port\n");
 			goto put_psy;
+		}
+		if (device_property_read_bool(parent, "qcom,legacy-dual-role-usb")) {
+			pd->legacy_port = device_create_with_groups(
+					&usbpd_legacy_class, &pd->dev, 0, pd,
+					usbpd_legacy_groups, "otg_default");
+			if (IS_ERR(pd->legacy_port)) {
+				dev_warn(parent, "could not register legacy USB port: %ld\n",
+					 PTR_ERR(pd->legacy_port));
+				pd->legacy_port = NULL;
+			}
 		}
 	}
 
@@ -4887,6 +5031,10 @@ struct usbpd *usbpd_create(struct device *parent)
 
 del_inst:
 	list_del(&pd->instance);
+	if (pd->legacy_port)
+		device_unregister(pd->legacy_port);
+	if (pd->typec_port)
+		typec_unregister_port(pd->typec_port);
 put_psy:
 	power_supply_put(pd->usb_psy);
 destroy_wq:
@@ -4911,25 +5059,37 @@ void usbpd_destroy(struct usbpd *pd)
 
 	list_del(&pd->instance);
 	power_supply_unreg_notifier(&pd->psy_nb);
+	if (pd->legacy_port)
+		device_del(pd->legacy_port);
 	power_supply_put(pd->usb_psy);
 	if (pd->bat_psy)
 		power_supply_put(pd->bat_psy);
 	if (pd->bms_psy)
 		power_supply_put(pd->bms_psy);
 	destroy_workqueue(pd->wq);
+	put_device(pd->legacy_port);
 	device_unregister(&pd->dev);
 }
 EXPORT_SYMBOL(usbpd_destroy);
 
 static int __init usbpd_init(void)
 {
+	int ret;
+
 	usbpd_ipc_log = ipc_log_context_create(NUM_LOG_PAGES, "usb_pd", 0);
-	return class_register(&usbpd_class);
+	ret = class_register(&usbpd_class);
+	if (ret)
+		return ret;
+	ret = class_register(&usbpd_legacy_class);
+	if (ret)
+		class_unregister(&usbpd_class);
+	return ret;
 }
 module_init(usbpd_init);
 
 static void __exit usbpd_exit(void)
 {
+	class_unregister(&usbpd_legacy_class);
 	class_unregister(&usbpd_class);
 }
 module_exit(usbpd_exit);
