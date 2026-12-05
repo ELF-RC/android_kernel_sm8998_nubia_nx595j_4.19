@@ -646,6 +646,18 @@ source "drivers/misc/cxl/Kconfig"
 source "drivers/misc/ocxl/Kconfig"
 source "drivers/misc/cardreader/Kconfig"
 source "drivers/misc/fpr_FingerprintCard/Kconfig"
+
+config FPR_GOODIX
+	tristate "Goodix fingerprint TEE interface"
+	depends on OF_GPIO && PINCTRL && INPUT && FB && NET
+	help
+	  Support the Goodix fingerprint HAL used by GF52xx sensors such
+	  as the GF5288. The driver exposes the goodix_fp character device
+	  for power and reset control, and delivers sensor interrupts and
+	  display events. SPI transfers and matching take place in the TEE.
+
+	  If built as a module, it will be called goodix-fingerprint.
+
 source "drivers/misc/qrc/Kconfig"
 endmenu
 
