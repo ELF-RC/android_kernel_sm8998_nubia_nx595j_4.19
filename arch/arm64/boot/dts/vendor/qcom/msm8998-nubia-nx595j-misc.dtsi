@@ -30,17 +30,19 @@
 
 /* The reference board drives the WCD reset from GPIO 63. */
 &cdc_reset_active {
-	pins = "gpio63";
-	function = "gpio";
-	drive-strength = <16>;
-	bias-pull-down;
-	output-high;
+	mux {
+		pins = "gpio63";
+	};
+	config {
+		pins = "gpio63";
+	};
 };
 
 &cdc_reset_sleep {
-	pins = "gpio63";
-	function = "gpio";
-	drive-strength = <16>;
-	bias-disable;
-	output-low;
+	mux {
+		pins = "gpio63";
+	};
+	config {
+		pins = "gpio63";
+	};
 };

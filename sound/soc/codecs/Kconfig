@@ -959,6 +959,15 @@ config SND_SOC_TAS2552
 	tristate "Texas Instruments TAS2552 Mono Audio amplifier"
 	depends on I2C
 
+config SND_SOC_TAS2555
+	tristate "Texas Instruments TAS2555 SmartAmp"
+	depends on I2C
+	select REGMAP_I2C
+	select CRC8
+	help
+	  Enable support for the TAS2555 speaker amplifier using TI's
+	  tas2555_uCDSP.bin tuning firmware.
+
 config SND_SOC_TAS5086
 	tristate "Texas Instruments TAS5086 speaker amplifier"
 	depends on I2C

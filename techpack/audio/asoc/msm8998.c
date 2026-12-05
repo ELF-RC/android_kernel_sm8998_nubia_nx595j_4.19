@@ -6735,6 +6735,14 @@ static int msm_populate_dai_link_component_of_node(
 		}
 
 		/* populate codec_of_node for snd card dai links */
+		if (IS_ENABLED(CONFIG_SND_SOC_TAS2555) &&
+		    dai_link[i].id == MSM_BACKEND_DAI_PRI_MI2S_RX &&
+		    dai_link[i].no_pcm &&
+		    of_property_match_string(cdev->of_node, "asoc-codec-names",
+					     "tas2555") >= 0) {
+			dai_link[i].codec_name = "tas2555";
+			dai_link[i].codec_dai_name = "tas2555 ASI1";
+		}
 		if (dai_link[i].codec_name && !dai_link[i].codec_of_node) {
 			index = of_property_match_string(cdev->of_node,
 						 "asoc-codec-names",
