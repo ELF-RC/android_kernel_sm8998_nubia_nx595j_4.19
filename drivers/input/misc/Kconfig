@@ -12,6 +12,26 @@ menuconfig INPUT_MISC
 
 if INPUT_MISC
 
+config INPUT_PA224
+	tristate "TXC PA224 proximity sensor"
+	depends on I2C && OF && REGMAP_I2C
+	help
+	  Report proximity changes from the PA224 to the legacy Nubia
+	  Android sensors HAL. The driver uses a wake-capable threshold
+	  interrupt and the thresholds supplied by the board.
+
+	  If built as a module, it will be called txc-pa224.
+
+config INPUT_BH1745
+	tristate "ROHM BH1745 ambient light and color sensor"
+	depends on I2C && OF && REGMAP_I2C
+	help
+	  Report illuminance from the BH1745 to the legacy Nubia Android
+	  sensors HAL. Expose synchronized red, green, blue and clear
+	  samples for applications that use the color sensor.
+
+	  If built as a module, it will be called rohm-bh1745.
+
 config INPUT_88PM860X_ONKEY
 	tristate "88PM860x ONKEY support"
 	depends on MFD_88PM860X
