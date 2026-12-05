@@ -4751,7 +4751,7 @@ static int synaptics_rmi4_probe(struct platform_device *pdev)
 	vir_button_map = hw_if->board_data->vir_button_map;
 	synaptics_rmi4_secure_touch_init(rmi4_data);
 
-	/* NX595J has separate touch supplies and does not need panel unblank. */
+	/* NX595J can power the touchscreen before panel unblank. */
 	wait_for_panel = !hw_if->board_data->is_nx595j;
 	mutex_lock(&rmi4_data->pm_mutex);
 #ifndef CONFIG_FB
@@ -4863,6 +4863,7 @@ static void synaptics_rmi4_display_state(struct synaptics_rmi4_data *rmi4_data,
 		goto unlock;
 
 	rmi4_data->fb_ready = active;
+	rmi4_data->fb_resumed_early = false;
 	if (rmi4_data->initialized)
 		ret = synaptics_rmi4_set_suspended(rmi4_data, !active);
 	else if (active)
@@ -4901,6 +4902,30 @@ static int synaptics_rmi4_dsi_panel_notifier_cb(struct notifier_block *self,
 	return 0;
 }
 #else
+static void synaptics_rmi4_prepare_unblank(struct synaptics_rmi4_data *rmi4_data,
+					  bool rollback)
+{
+	int ret;
+
+	mutex_lock(&rmi4_data->pm_mutex);
+	if (!rmi4_data->initialized || rmi4_data->removing)
+		goto unlock;
+
+	/* Only undo a resume that this unblank actually performed. */
+	if ((rollback && !rmi4_data->fb_resumed_early) ||
+	    (!rollback && !rmi4_data->suspend))
+		goto unlock;
+
+	ret = synaptics_rmi4_set_suspended(rmi4_data, rollback);
+	rmi4_data->fb_resumed_early = !rollback && !rmi4_data->suspend;
+	if (ret)
+		dev_warn(&rmi4_data->pdev->dev, "Failed to %s touchscreen: %d\n",
+			 rollback ? "roll back resume of" : "resume", ret);
+
+unlock:
+	mutex_unlock(&rmi4_data->pm_mutex);
+}
+
 static int synaptics_rmi4_fb_notifier_cb(struct notifier_block *self,
 		unsigned long event, void *data)
 {
@@ -4914,6 +4939,24 @@ static int synaptics_rmi4_fb_notifier_cb(struct notifier_block *self,
 		return 0;
 
 	transition = *(int *)evdata->data;
+	if (rmi4_data->hw_if->board_data->is_nx595j) {
+		/* MDSS treats NORMAL as unblank for this video-mode panel. */
+		bool active = transition == FB_BLANK_UNBLANK ||
+			      transition == FB_BLANK_NORMAL;
+
+		/*
+		 * Touch and LCD share PM8998 L14. Restore touch power before
+		 * the panel is initialized, and remove it after panel shutdown.
+		 */
+		if (event == FB_EVENT_BLANK)
+			synaptics_rmi4_display_state(rmi4_data, active);
+		else if (active && (event == FB_EARLY_EVENT_BLANK ||
+				    event == FB_R_EARLY_EVENT_BLANK))
+			synaptics_rmi4_prepare_unblank(rmi4_data,
+						event == FB_R_EARLY_EVENT_BLANK);
+		return 0;
+	}
+
 	if (event == FB_EARLY_EVENT_BLANK && transition == FB_BLANK_POWERDOWN)
 		synaptics_rmi4_display_state(rmi4_data, false);
 	else if ((event == FB_EVENT_BLANK && transition == FB_BLANK_UNBLANK) ||

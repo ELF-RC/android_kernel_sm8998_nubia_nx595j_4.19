@@ -354,6 +354,7 @@ struct synaptics_rmi4_f01_device_status {
  * @sensor_sleep: flag to indicate sleep state of sensor
  * @stay_awake: flag to indicate whether to stay awake during suspend
  * @fb_ready: flag to indicate whether display framebuffer in ready state
+ * @fb_resumed_early: touch was resumed for a pending framebuffer unblank
  * @f11_wakeup_gesture: flag to indicate support for wakeup gestures in F$11
  * @f12_wakeup_gesture: flag to indicate support for wakeup gestures in F$12
  * @enable_wakeup_gesture: flag to indicate usage of wakeup gestures
@@ -433,6 +434,7 @@ struct synaptics_rmi4_data {
 	bool sensor_sleep;
 	bool stay_awake;
 	bool fb_ready;
+	bool fb_resumed_early;
 	bool f11_wakeup_gesture;
 	bool f12_wakeup_gesture;
 	bool enable_wakeup_gesture;
