@@ -729,6 +729,8 @@ struct tasha_priv {
 
 	/* num of slim ports required */
 	struct wcd9xxx_codec_dai_data  dai[NUM_CODEC_DAIS];
+	unsigned long slim_rx_pending;
+	unsigned long slim_rx_active;
 
 	/* SoundWire data structure */
 	struct tasha_swr_ctrl_data *swr_ctrl_data;
@@ -3012,6 +3014,28 @@ static int tasha_codec_enable_slim_chmask(struct wcd9xxx_codec_dai_data *dai,
 	return ret;
 }
 
+static int tasha_codec_start_slimrx(struct snd_soc_component *component,
+				   unsigned int id)
+{
+	struct tasha_priv *tasha = snd_soc_component_get_drvdata(component);
+	struct wcd9xxx_codec_dai_data *dai = &tasha->dai[id];
+	struct wcd9xxx *core = dev_get_drvdata(component->dev->parent);
+	int ret;
+
+	dai->bus_down_in_recovery = false;
+	tasha_codec_enable_int_port(dai, component);
+	tasha_codec_enable_slim_chmask(dai, true);
+	ret = wcd9xxx_cfg_slim_sch_rx(core, &dai->wcd9xxx_ch_list, dai->rate,
+				      dai->bit_width, &dai->grph);
+	if (ret) {
+		dai->ch_mask = 0;
+		return ret;
+	}
+	clear_bit(id, &tasha->slim_rx_pending);
+	set_bit(id, &tasha->slim_rx_active);
+	return 0;
+}
+
 static int tasha_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
 				     struct snd_kcontrol *kcontrol,
 				     int event)
@@ -3040,17 +3064,20 @@ static int tasha_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		dai->bus_down_in_recovery = false;
-		tasha_codec_enable_int_port(dai, component);
-		(void) tasha_codec_enable_slim_chmask(dai, true);
-		ret = wcd9xxx_cfg_slim_sch_rx(core, &dai->wcd9xxx_ch_list,
-					      dai->rate, dai->bit_width,
-					      &dai->grph);
+		/* A live mixer change can power the AIF before BE hw_params. */
+		if (!dai->rate || !dai->bit_width)
+			set_bit(w->shift, &tasha_p->slim_rx_pending);
+		else
+			ret = tasha_codec_start_slimrx(component, w->shift);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
-		tasha_codec_vote_max_bw(component, true);
+		if (test_bit(w->shift, &tasha_p->slim_rx_active))
+			tasha_codec_vote_max_bw(component, true);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		clear_bit(w->shift, &tasha_p->slim_rx_pending);
+		if (!test_and_clear_bit(w->shift, &tasha_p->slim_rx_active))
+			break;
 		ret = wcd9xxx_disconnect_port(core, &dai->wcd9xxx_ch_list,
 					      dai->grph);
 		dev_dbg(component->dev, "%s: Disconnect RX port, ret = %d\n",
@@ -9396,6 +9423,8 @@ static const struct soc_enum tasha_spkr_boost_stage_enum =
 static const struct snd_kcontrol_new tasha_analog_gain_controls[] = {
 	SOC_ENUM_EXT("EAR PA Gain", tasha_ear_pa_gain_enum,
 		tasha_ear_pa_gain_get, tasha_ear_pa_gain_put),
+	SOC_ENUM_EXT("EAR SPKR PA Gain", tasha_ear_spkr_pa_gain_enum,
+		     tasha_ear_spkr_pa_gain_get, tasha_ear_spkr_pa_gain_put),
 
 	SOC_SINGLE_TLV("HPHL Volume", WCD9335_HPH_L_EN, 0, 20, 1,
 		line_gain),
@@ -9425,9 +9454,6 @@ static const struct snd_kcontrol_new tasha_analog_gain_controls[] = {
 };
 
 static const struct snd_kcontrol_new tasha_spkr_wsa_controls[] = {
-	SOC_ENUM_EXT("EAR SPKR PA Gain", tasha_ear_spkr_pa_gain_enum,
-		     tasha_ear_spkr_pa_gain_get, tasha_ear_spkr_pa_gain_put),
-
 	SOC_ENUM_EXT("SPKR Left Boost Max State", tasha_spkr_boost_stage_enum,
 			tasha_spkr_left_boost_stage_get,
 			tasha_spkr_left_boost_stage_put),
@@ -11851,12 +11877,23 @@ prim_rate:
 static int tasha_prepare(struct snd_pcm_substream *substream,
 			 struct snd_soc_dai *dai)
 {
+	struct snd_soc_component *component = dai->component;
+	struct tasha_priv *tasha = snd_soc_component_get_drvdata(component);
+	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
+	int ret = 0;
+
 	pr_debug("%s(): substream = %s  stream = %d\n", __func__,
 		 substream->name, substream->stream);
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		tasha_codec_vote_max_bw(dai->component, false);
-	return 0;
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+
+	snd_soc_dapm_mutex_lock(dapm);
+	if (test_bit(dai->id, &tasha->slim_rx_pending))
+		ret = tasha_codec_start_slimrx(component, dai->id);
+	snd_soc_dapm_mutex_unlock(dapm);
+	tasha_codec_vote_max_bw(component, false);
+	return ret;
 }
 
 static int tasha_hw_params(struct snd_pcm_substream *substream,
@@ -14493,7 +14530,7 @@ static void tasha_add_child_devices(struct work_struct *work)
 	platdata = &tasha->swr_plat_data;
 	tasha->child_count = 0;
 
-	for_each_child_of_node(wcd9xxx->dev->of_node, node) {
+	for_each_available_child_of_node(wcd9xxx->dev->of_node, node) {
 		if (!strcmp(node->name, "swr_master"))
 			strlcpy(plat_dev_name, "tasha_swr_ctrl",
 				(WCD9335_STRING_LEN - 1));

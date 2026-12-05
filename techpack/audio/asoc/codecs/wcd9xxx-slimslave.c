@@ -250,8 +250,8 @@ int wcd9xxx_cfg_slim_sch_rx(struct wcd9xxx *wcd9xxx,
 	ret = slim_define_ch(wcd9xxx->slim, &prop, ch_h, ch_cnt,
 			     true, grph);
 	if (ret < 0) {
-		pr_err("%s: slim_define_ch failed ret[%d]\n",
-		       __func__, ret);
+		pr_err("%s: slim_define_ch failed (%u channels, %u Hz, %u bits): %d\n",
+		       __func__, ch_cnt, rate, bit_width, ret);
 		goto err;
 	}
 
