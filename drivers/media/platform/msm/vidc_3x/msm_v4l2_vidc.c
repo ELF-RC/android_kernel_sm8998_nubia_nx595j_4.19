@@ -12,11 +12,13 @@
  * GNU General Public License for more details.
  */
 
+#include <linux/compat.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/init.h>
 #include <linux/ioctl.h>
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -34,6 +36,133 @@
 #include "vidc_hfi_api.h"
 
 #define BASE_DEVICE_NUMBER 32
+
+/*
+ * The NX595J 32-bit OMX libraries use the factory 4.4 private control IDs.
+ * For example, the old P-frame interval ID now selects rotation.
+ */
+static const u32 nubia_ctrl_ids[] = {
+	[0] = V4L2_CID_MPEG_VIDC_VIDEO_PICTYPE_DEC_MODE,
+	[1] = V4L2_CID_MPEG_VIDC_VIDEO_KEEP_ASPECT_RATIO,
+	[2] = V4L2_CID_MPEG_VIDC_VIDEO_POST_LOOP_DEBLOCKER_MODE,
+	[3] = V4L2_CID_MPEG_VIDC_VIDEO_DIVX_FORMAT,
+	[4] = V4L2_CID_MPEG_VIDC_VIDEO_MB_ERROR_MAP_REPORTING,
+	[5] = V4L2_CID_MPEG_VIDC_VIDEO_CONTINUE_DATA_TRANSFER,
+	[6] = V4L2_CID_MPEG_VIDC_VIDEO_STREAM_FORMAT,
+	[7] = V4L2_CID_MPEG_VIDC_VIDEO_OUTPUT_ORDER,
+	[8] = V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE,
+	[9] = V4L2_CID_MPEG_VIDC_VIDEO_IDR_PERIOD,
+	[10] = V4L2_CID_MPEG_VIDC_VIDEO_NUM_P_FRAMES,
+	[11] = V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES,
+	[12] = V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME,
+	[13] = V4L2_CID_MPEG_VIDC_VIDEO_RATE_CONTROL,
+	[14] = V4L2_CID_MPEG_VIDC_VIDEO_ROTATION,
+	[15] = V4L2_CID_MPEG_VIDC_VIDEO_H264_CABAC_MODEL,
+	[16] = V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_MODE,
+	[17] = V4L2_CID_MPEG_VIDC_VIDEO_AIR_MBS,
+	[18] = V4L2_CID_MPEG_VIDC_VIDEO_AIR_REF,
+	[19] = V4L2_CID_MPEG_VIDC_VIDEO_CIR_MBS,
+	[20] = V4L2_CID_MPEG_VIDC_VIDEO_H263_PROFILE,
+	[21] = V4L2_CID_MPEG_VIDC_VIDEO_H263_LEVEL,
+	[22] = V4L2_CID_MPEG_VIDC_VIDEO_AU_DELIMITER,
+	[23] = V4L2_CID_MPEG_VIDC_VIDEO_SYNC_FRAME_DECODE,
+	[24] = V4L2_CID_MPEG_VIDC_VIDEO_SECURE,
+	[25] = V4L2_CID_MPEG_VIDC_VIDEO_EXTRADATA,
+	[26] = V4L2_CID_MPEG_VIDC_SET_PERF_LEVEL,
+	[27] = V4L2_CID_MPEG_VIDEO_MULTI_SLICE_GOB,
+	[28] = V4L2_CID_MPEG_VIDEO_MULTI_SLICE_DELIVERY_MODE,
+	[29] = V4L2_CID_MPEG_VIDC_VIDEO_H264_VUI_TIMING_INFO,
+	[30] = V4L2_CID_MPEG_VIDC_VIDEO_ALLOC_MODE_INPUT,
+	[31] = V4L2_CID_MPEG_VIDC_VIDEO_ALLOC_MODE_OUTPUT,
+	[32] = V4L2_CID_MPEG_VIDC_VIDEO_FRAME_ASSEMBLY,
+	[33] = V4L2_CID_MPEG_VIDC_VIDEO_VP8_PROFILE_LEVEL,
+	[34] = V4L2_CID_MPEG_VIDC_VIDEO_H264_VUI_BITSTREAM_RESTRICT,
+	[35] = V4L2_CID_MPEG_VIDC_VIDEO_PRESERVE_TEXT_QUALITY,
+	[36] = V4L2_CID_MPEG_VIDC_VIDEO_DEINTERLACE,
+	[37] = V4L2_CID_MPEG_VIDC_VIDEO_MPEG4_TIME_RESOLUTION,
+	[38] = V4L2_CID_MPEG_VIDC_VIDEO_STREAM_OUTPUT_MODE,
+	[39] = V4L2_CID_MPEG_VIDC_VIDEO_SCS_THRESHOLD,
+	[40] = V4L2_CID_MPEG_VIDC_VIDEO_MPEG2_LEVEL,
+	[41] = V4L2_CID_MPEG_VIDC_VIDEO_MPEG2_PROFILE,
+	[42] = V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_SEQ_HEADER,
+	[43] = V4L2_CID_MPEG_VIDC_VIDEO_MVC_BUFFER_LAYOUT,
+	[44] = V4L2_CID_MPEG_VIDC_VIDEO_VP8_MIN_QP,
+	[45] = V4L2_CID_MPEG_VIDC_VIDEO_VP8_MAX_QP,
+	[46] = V4L2_CID_MPEG_VIDC_VIDEO_CONCEAL_COLOR,
+	[47] = V4L2_CID_MPEG_VIDC_VIDEO_LTRMODE,
+	[48] = V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT,
+	[49] = V4L2_CID_MPEG_VIDC_VIDEO_USELTRFRAME,
+	[50] = V4L2_CID_MPEG_VIDC_VIDEO_MARKLTRFRAME,
+	[51] = V4L2_CID_MPEG_VIDC_VIDEO_HIER_P_NUM_LAYERS,
+	[52] = V4L2_CID_MPEG_VIDC_VIDEO_RATE_CONTROL_TIMESTAMP_MODE,
+	[53] = V4L2_CID_MPEG_VIDC_VIDEO_ENABLE_INITIAL_QP,
+	[54] = V4L2_CID_MPEG_VIDC_VIDEO_INITIAL_I_FRAME_QP,
+	[55] = V4L2_CID_MPEG_VIDC_VIDEO_INITIAL_P_FRAME_QP,
+	[56] = V4L2_CID_MPEG_VIDC_VIDEO_INITIAL_B_FRAME_QP,
+	[57] = V4L2_CID_MPEG_VIDC_VIDEO_IFRAME_X_RANGE,
+	[58] = V4L2_CID_MPEG_VIDC_VIDEO_PFRAME_X_RANGE,
+	[59] = V4L2_CID_MPEG_VIDC_VIDEO_BFRAME_X_RANGE,
+	[60] = V4L2_CID_MPEG_VIDC_VIDEO_IFRAME_Y_RANGE,
+	[61] = V4L2_CID_MPEG_VIDC_VIDEO_PFRAME_Y_RANGE,
+	[62] = V4L2_CID_MPEG_VIDC_VIDEO_BFRAME_Y_RANGE,
+	[63] = V4L2_CID_MPEG_VIDC_VIDEO_VPX_ERROR_RESILIENCE,
+	[64] = V4L2_CID_MPEG_VIDC_VIDEO_BUFFER_SIZE_LIMIT,
+	[65] = V4L2_CID_MPEG_VIDC_VIDEO_HEVC_PROFILE,
+	[66] = V4L2_CID_MPEG_VIDC_VIDEO_HEVC_TIER_LEVEL,
+	[67] = V4L2_CID_MPEG_VIDC_VIDEO_H264_NAL_SVC,
+	[68] = V4L2_CID_MPEG_VIDC_VIDEO_PERF_MODE,
+	[69] = V4L2_CID_MPEG_VIDC_VIDEO_HIER_B_NUM_LAYERS,
+	[70] = V4L2_CID_MPEG_VIDC_VIDEO_SECURE_SCALING_THRESHOLD,
+	[71] = V4L2_CID_MPEG_VIDC_VIDEO_NON_SECURE_OUTPUT2,
+	[72] = V4L2_CID_MPEG_VIDC_VIDEO_HYBRID_HIERP_MODE,
+	[73] = V4L2_CID_MPEG_VIDC_VIDEO_DPB_COLOR_FORMAT,
+	[74] = V4L2_CID_MPEG_VIDC_VIDEO_MBI_STATISTICS_MODE,
+	[75] = V4L2_CID_VIDC_QBUF_MODE,
+	[76] = V4L2_CID_MPEG_VIDC_VIDEO_MAX_HIERP_LAYERS,
+	[77] = V4L2_CID_MPEG_VIDC_VIDEO_BASELAYER_ID,
+	[78] = V4L2_CID_MPEG_VIDC_VIDEO_CONFIG_QP,
+	[79] = V4L2_CID_MPEG_VIDC_VENC_PARAM_SAR_WIDTH,
+	[80] = V4L2_CID_MPEG_VIDC_VENC_PARAM_SAR_HEIGHT,
+	[81] = V4L2_CID_MPEG_VIDC_VIDEO_VQZIP_SEI,
+	[82] = V4L2_CID_MPEG_VIDC_VENC_PARAM_LAYER_BITRATE,
+	[83] = V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY,
+	[84] = V4L2_CID_MPEG_VIDC_VIDEO_OPERATING_RATE,
+	[85] = V4L2_CID_MPEG_VIDC_VIDEO_VENC_BITRATE_TYPE,
+	[86] = V4L2_CID_MPEG_VIDC_VIDEO_H264_PIC_ORDER_CNT,
+	[87] = V4L2_CID_MPEG_VIDC_VIDEO_VPE_CSC,
+	[88] = V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE,
+	[89] = V4L2_CID_MPEG_VIDC_VIDEO_BLUR_WIDTH,
+	[90] = V4L2_CID_MPEG_VIDC_VIDEO_BLUR_HEIGHT,
+	[91] = V4L2_CID_MPEG_VIDEO_MIN_QP_PACKED,
+	[92] = V4L2_CID_MPEG_VIDEO_MAX_QP_PACKED,
+	[93] = V4L2_CID_MPEG_VIDC_VIDEO_H264_TRANSFORM_8x8,
+	[94] = V4L2_CID_MPEG_VIDC_VIDEO_COLOR_SPACE,
+	[95] = V4L2_CID_MPEG_VIDC_VIDEO_FULL_RANGE,
+	[96] = V4L2_CID_MPEG_VIDC_VIDEO_TRANSFER_CHARS,
+	[97] = V4L2_CID_MPEG_VIDC_VIDEO_MATRIX_COEFFS,
+	[98] = V4L2_CID_MPEG_VIDC_VIDEO_IFRAME_SIZE_TYPE,
+	[99] = V4L2_CID_MPEG_VIDC_VIDEO_I_FRAME_QP,
+	[100] = V4L2_CID_MPEG_VIDC_VIDEO_P_FRAME_QP,
+	[101] = V4L2_CID_MPEG_VIDC_VIDEO_B_FRAME_QP,
+	[102] = V4L2_CID_MPEG_VIDC_VIDEO_AU_DELIMITER,
+};
+
+static bool msm_vidc_uses_nubia_ctrls(void)
+{
+	return is_compat_task() && of_machine_is_compatible("nubia,nx595j");
+}
+
+static u32 msm_vidc_nubia_ctrl_id(u32 id)
+{
+	u32 offset = id - V4L2_CID_MPEG_MSM_VIDC_BASE;
+
+	if (offset >= 0x100)
+		return id;
+	if (offset >= ARRAY_SIZE(nubia_ctrl_ids))
+		return 0;
+
+	return nubia_ctrl_ids[offset];
+}
 
 struct msm_vidc_drv *vidc_driver;
 
@@ -117,28 +246,105 @@ int msm_v4l2_g_fmt(struct file *file, void *fh,
 	return msm_vidc_g_fmt((void *)vidc_inst, f);
 }
 
+static int msm_v4l2_ctrl(struct file *file, void *fh,
+			struct v4l2_control *ctrl, bool set)
+{
+	static const s32 intra_refresh_modes[] = {
+		V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_NONE,
+		V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_CYCLIC,
+		V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_ADAPTIVE,
+		V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_CYCLIC_ADAPTIVE,
+		V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_RANDOMMODE,
+	};
+	struct msm_vidc_inst *vidc_inst = get_vidc_inst(file, fh);
+	struct v4l2_control translated = *ctrl;
+	bool nubia = msm_vidc_uses_nubia_ctrls();
+	bool intra_refresh;
+	unsigned int i;
+	int ret;
+
+	if (nubia) {
+		translated.id = msm_vidc_nubia_ctrl_id(ctrl->id);
+		if (!translated.id)
+			return -EINVAL;
+	}
+
+	intra_refresh = nubia &&
+		translated.id == V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_MODE;
+	if (set && intra_refresh) {
+		i = ctrl->value;
+		if (i >= ARRAY_SIZE(intra_refresh_modes))
+			return -ERANGE;
+		translated.value = intra_refresh_modes[i];
+	}
+
+	if (set)
+		ret = msm_vidc_s_ctrl(vidc_inst, &translated);
+	else
+		ret = msm_vidc_g_ctrl(vidc_inst, &translated);
+	if (ret)
+		return ret;
+
+	if (intra_refresh) {
+		for (i = 0; i < ARRAY_SIZE(intra_refresh_modes); i++)
+			if (intra_refresh_modes[i] == translated.value)
+				break;
+		if (i == ARRAY_SIZE(intra_refresh_modes))
+			return -ERANGE;
+		ctrl->value = i;
+	} else {
+		ctrl->value = translated.value;
+	}
+	return 0;
+}
+
 int msm_v4l2_s_ctrl(struct file *file, void *fh,
 					struct v4l2_control *a)
 {
-	struct msm_vidc_inst *vidc_inst = get_vidc_inst(file, fh);
-
-	return msm_vidc_s_ctrl((void *)vidc_inst, a);
+	return msm_v4l2_ctrl(file, fh, a, true);
 }
 
 int msm_v4l2_g_ctrl(struct file *file, void *fh,
 					struct v4l2_control *a)
 {
-	struct msm_vidc_inst *vidc_inst = get_vidc_inst(file, fh);
-
-	return msm_vidc_g_ctrl((void *)vidc_inst, a);
+	return msm_v4l2_ctrl(file, fh, a, false);
 }
 
 int msm_v4l2_s_ext_ctrl(struct file *file, void *fh,
 					struct v4l2_ext_controls *a)
 {
 	struct msm_vidc_inst *vidc_inst = get_vidc_inst(file, fh);
+	u32 *ids;
+	unsigned int i;
+	int ret;
 
-	return msm_vidc_s_ext_ctrl((void *)vidc_inst, a);
+	if (!msm_vidc_uses_nubia_ctrls() || !a->count)
+		return msm_vidc_s_ext_ctrl(vidc_inst, a);
+
+	ids = kvmalloc_array(a->count, sizeof(*ids), GFP_KERNEL);
+	if (!ids)
+		return -ENOMEM;
+
+	for (i = 0; i < a->count; i++) {
+		u32 id = msm_vidc_nubia_ctrl_id(a->controls[i].id);
+
+		if (!id) {
+			a->error_idx = i;
+			ret = -EINVAL;
+			goto restore_ids;
+		}
+		ids[i] = a->controls[i].id;
+		a->controls[i].id = id;
+	}
+	ret = msm_vidc_s_ext_ctrl(vidc_inst, a);
+
+restore_ids:
+	while (i) {
+		i--;
+		a->controls[i].id = ids[i];
+	}
+	kvfree(ids);
+	return ret;
 }
 
 int msm_v4l2_reqbufs(struct file *file, void *fh,
