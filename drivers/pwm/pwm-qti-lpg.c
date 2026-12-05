@@ -1131,6 +1131,7 @@ static int qpnp_lpg_pwm_set_output_pattern(struct pwm_chip *pwm_chip,
 		if (duty_ns > period_ns) {
 			dev_err(lpg->chip->dev, "duty %lluns is larger than period %lluns\n",
 					duty_ns, period_ns);
+			rc = -EINVAL;
 			goto err;
 		}
 		/* Translate the pattern in duty_ns to percentage */
@@ -1148,7 +1149,7 @@ static int qpnp_lpg_pwm_set_output_pattern(struct pwm_chip *pwm_chip,
 
 	lpg->lut_written = true;
 	memcpy(lpg->ramp_config.pattern, percentages,
-			output_pattern->num_entries);
+	       output_pattern->num_entries * sizeof(*percentages));
 	lpg->ramp_config.hi_idx = lpg->ramp_config.lo_idx +
 				output_pattern->num_entries - 1;
 
