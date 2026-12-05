@@ -1,0 +1,12 @@
+Nubia NX595J WLAN front-end identification
+
+Two GPIO straps identify the radio front end fitted to the board. The
+driver samples them with both pull directions to distinguish floating
+pins from pins tied to either level.
+
+Required properties:
+- compatible: Must be "nubia,nx595j-wifi-board-id".
+- config-gpios: Two active-high GPIOs, in GPIO59, GPIO60 order.
+- pinctrl-names: Must contain "default" and "pull-down".
+- pinctrl-0: GPIO input configuration with pull-up enabled.
+- pinctrl-1: GPIO input configuration with pull-down enabled.

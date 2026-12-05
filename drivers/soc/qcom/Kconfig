@@ -987,6 +987,19 @@ config ICNSS_QMI
 	  and configurations. It also send WLAN on/off control message to FW
 	  over QMI channel.
 
+config NUBIA_NX595J_WIFI
+	bool "Nubia NX595J Wi-Fi board support"
+	depends on ARCH_QCOM && OF && GPIOLIB && PINCTRL
+	depends on ICNSS=y && ICNSS_QMI && QCA_CLD_WLAN=y
+	help
+	  Read the WLAN front-end selection straps on Nubia NX595J and
+	  expose the result in /sys/nubia_hw_version/wifi_config_type.
+	  The factory firmware loader uses it to select the board data file
+	  for the radio front end fitted to the device.
+
+	  Also load the built-in WLAN driver before the NX595J vendor HAL
+	  starts. The HAL expects the driver to register wlan0 on its own.
+
 config QPNP_HAPTIC
 	tristate "Haptic support for QPNP PMIC"
 	depends on ARCH_QCOM

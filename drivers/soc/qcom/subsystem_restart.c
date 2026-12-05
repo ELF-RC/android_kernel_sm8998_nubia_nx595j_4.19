@@ -1805,6 +1805,21 @@ static void init_all_completions(struct subsys_device *subsys_dev)
 	init_completion(&subsys_dev->shutdown_ack);
 }
 
+static int subsys_alloc_id(struct device_node *node)
+{
+	int id = of_alias_get_id(node, "subsys");
+
+	if (id >= 0 && id < INT_MAX)
+		return ida_simple_get(&subsys_ida, id, id + 1, GFP_KERNEL);
+
+	/* Keep unaliased subsystems out of the DT's fixed ID range. */
+	id = of_alias_get_highest_id("subsys");
+	if (id == INT_MAX)
+		return -EINVAL;
+
+	return ida_simple_get(&subsys_ida, max(id, -1) + 1, 0, GFP_KERNEL);
+}
+
 struct subsys_device *subsys_register(struct subsys_desc *desc)
 {
 	struct subsys_device *subsys;
@@ -1843,7 +1858,7 @@ struct subsys_device *subsys_register(struct subsys_desc *desc)
 	spin_lock_init(&subsys->track.s_lock);
 	init_subsys_timer(desc);
 
-	subsys->id = ida_simple_get(&subsys_ida, 0, 0, GFP_KERNEL);
+	subsys->id = subsys_alloc_id(ofnode);
 	if (subsys->id < 0) {
 		wakeup_source_unregister(subsys->ssr_wlock);
 		ret = subsys->id;

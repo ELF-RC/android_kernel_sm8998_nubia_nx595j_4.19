@@ -151,6 +151,11 @@ struct platform_device *of_device_alloc(struct device_node *np,
 	dev->dev.fwnode = &np->fwnode;
 	dev->dev.parent = parent ? : &platform_bus;
 
+	/* NX595J vendor policy labels the original /sys/devices/soc tree. */
+	if (!parent && of_node_is_root(np->parent) && !strcmp(np->name, "soc") &&
+	    of_machine_is_compatible("nubia,nx595j"))
+		dev->dev.parent = NULL;
+
 	if (bus_id)
 		dev_set_name(&dev->dev, "%s", bus_id);
 	else

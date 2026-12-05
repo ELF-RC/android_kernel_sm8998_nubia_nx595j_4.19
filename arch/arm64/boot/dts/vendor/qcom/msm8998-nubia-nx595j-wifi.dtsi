@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	aliases {
+		/* Keep the subsystem numbers used by the stock vendor policy. */
+		subsys0 = &{/soc/qcom,ipa_fws@1e08000};
+		subsys1 = &{/soc/qcom,venus@cce0000};
+		subsys2 = &{/soc/qcom,spss@1d00000};
+		subsys3 = &pil_gpu;
+		subsys4 = &{/soc/qcom,lpass@17300000};
+		subsys5 = &{/soc/qcom,ssc@5c00000};
+		subsys6 = &pil_modem;
+	};
+};
+
+&soc {
+	wifi-board-id {
+		compatible = "nubia,nx595j-wifi-board-id";
+		config-gpios = <&tlmm 59 GPIO_ACTIVE_HIGH>,
+			       <&tlmm 60 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default", "pull-down";
+		pinctrl-0 = <&wifi_id_pull_up>;
+		pinctrl-1 = <&wifi_id_pull_down>;
+	};
+};
+
+&tlmm {
+	wifi_id_pull_up: wifi-id-pull-up {
+		pins = "gpio59", "gpio60";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	wifi_id_pull_down: wifi-id-pull-down {
+		pins = "gpio59", "gpio60";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-down;
+	};
+};

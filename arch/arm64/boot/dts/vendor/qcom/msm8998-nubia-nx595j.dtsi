@@ -15,9 +15,11 @@
 #include "msm8998-nubia-nx595j-audio.dtsi"
 #include "msm8998-nubia-nx595j-bluetooth.dtsi"
 #include "msm8998-nubia-nx595j-nfc.dtsi"
+#include "msm8998-nubia-nx595j-wifi.dtsi"
 
 / {
-	compatible = "qcom,msm8998-mtp", "qcom,msm8998", "qcom,mtp";
+	compatible = "qcom,msm8998-mtp", "qcom,msm8998", "qcom,mtp",
+		     "nubia,nx595j";
 	qcom,board-id = <8 0>;
 
 	reserved-memory {

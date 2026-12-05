@@ -34,6 +34,7 @@
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <wlan_hdd_tx_rx.h>
 #include <wni_api.h>
 #include <wlan_hdd_cfg.h>
@@ -15458,10 +15459,20 @@ static int hdd_module_init(void)
 	int ret;
 
 	ret = wlan_hdd_state_ctrl_param_create();
-	if (ret)
+	if (ret) {
 		pr_err("wlan_hdd_state_create:%x\n", ret);
+		return ret;
+	}
 
-	return ret;
+	/* The NX595J HAL waits for wlan0 without writing ON to /dev/wlan. */
+	if (IS_ENABLED(CONFIG_NUBIA_NX595J_WIFI) &&
+	    of_machine_is_compatible("nubia,nx595j")) {
+		ret = hdd_driver_load();
+		if (ret)
+			pr_err("wlan: Failed to load built-in driver: %d\n", ret);
+	}
+
+	return 0;
 }
 
 /**
@@ -16849,7 +16860,12 @@ wlan_hdd_add_monitor_check(struct hdd_context *hdd_ctx,
 #endif /* WLAN_FEATURE_PKT_CAPTURE */
 
 /* Register the module init/exit functions */
+#if defined(CONFIG_NUBIA_NX595J_WIFI) && !defined(MODULE)
+/* ICNSS can defer probing until its ADC and supplies are available. */
+late_initcall_sync(hdd_module_init);
+#else
 module_init(hdd_module_init);
+#endif
 module_exit(hdd_module_exit);
 
 MODULE_LICENSE("Dual BSD/GPL");
@@ -16928,4 +16944,3 @@ static const struct kernel_param_ops timer_multiplier_ops = {
 };
 
 module_param_cb(timer_multiplier, &timer_multiplier_ops, NULL, 0644);
-
