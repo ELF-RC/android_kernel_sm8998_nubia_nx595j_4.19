@@ -67,3 +67,13 @@ config NFC_NQ
           This enables the NFC driver for NQx based devices.
           This is for i2c connected version. NCI protocol logic
           resides in the usermode and it has no other NFC dependencies.
+
+config NFC_BCM2079X
+	tristate "Broadcom BCM2079x I2C transport for Android"
+	depends on I2C && OF_GPIO && PINCTRL && COMMON_CLK
+	help
+	  Expose the raw I2C transport, enable and wake controls used by
+	  the Broadcom Android NFC HAL. The HAL handles NCI and controller
+	  firmware through the bcm2079x character device.
+
+	  If built as a module, it will be called bcm2079x-i2c.
