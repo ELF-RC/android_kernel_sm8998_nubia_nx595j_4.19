@@ -8,10 +8,87 @@
  * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
  */
 
+#include <dt-bindings/gpio/gpio.h>
+
 &pmi8998_charger {
 	qcom,fcc-max-ua = <2150000>;
 	qcom,fv-max-uv = <4400000>;
 	qcom,usb-icl-ua = <2000000>;
+	nubia,direct-charger = <&nx595j_wp502x>;
+};
+
+/*
+ * NeoCharge uses a separate GPIO I2C bus on PMI8998. The pins and
+ * external fuel gauge below match the NX595J V3.32 factory DTBs.
+ */
+&pmi8998_gpios {
+	wp502x_bus_pins: wp502x-bus-state {
+		pins = "gpio1", "gpio11";
+		function = "normal";
+		power-source = <0>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	wp502x_control_pins: wp502x-control-state {
+		ready {
+			pins = "gpio3";
+			function = "normal";
+			power-source = <0>;
+			bias-pull-down;
+			input-enable;
+		};
+
+		enable {
+			pins = "gpio6";
+			function = "normal";
+			power-source = <0>;
+			output-high;
+		};
+	};
+};
+
+&soc {
+	wp502x_vref: regulator-wp502x-vref {
+		compatible = "regulator-fixed";
+		regulator-name = "wp502x-vref-1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 51 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <30000>;
+	};
+
+	i2c-wp502x {
+		compatible = "i2c-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wp502x_bus_pins>;
+		sda-gpios = <&pmi8998_gpios 11 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&pmi8998_gpios 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		nx595j_wp502x: charger@c {
+			compatible = "nubia,nx595j-wp502x";
+			reg = <0xc>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&wp502x_control_pins>;
+			vref-supply = <&wp502x_vref>;
+			enable-gpios = <&pmi8998_gpios 6 GPIO_ACTIVE_LOW>;
+			ready-gpios = <&pmi8998_gpios 3 GPIO_ACTIVE_HIGH>;
+			fuel-gauge = <&nx595j_bq27520>;
+			constant-charge-current-max-microamp = <2150000>;
+		};
+	};
+};
+
+&i2c_7 {
+	nx595j_bq27520: fuel-gauge@55 {
+		compatible = "ti,bq27520g4";
+		reg = <0x55>;
+		ti,report-as-bms;
+	};
 };
 
 &vendor {

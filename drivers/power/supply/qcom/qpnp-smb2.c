@@ -443,6 +443,26 @@ static enum power_supply_property smb2_usb_props[] = {
 	POWER_SUPPLY_PROP_MOISTURE_DETECTED,
 };
 
+static bool smb2_direct_charger_online(struct smb_charger *chg)
+{
+	union power_supply_propval value;
+	struct power_supply *direct;
+	bool online;
+
+	if (!of_property_read_bool(chg->dev->of_node, "nubia,direct-charger"))
+		return false;
+
+	direct = power_supply_get_by_phandle(chg->dev->of_node,
+					    "nubia,direct-charger");
+	if (IS_ERR_OR_NULL(direct))
+		return false;
+
+	online = !power_supply_get_property(direct, POWER_SUPPLY_PROP_ONLINE,
+					    &value) && value.intval;
+	power_supply_put(direct);
+	return online;
+}
+
 static int smb2_usb_get_prop(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
@@ -459,6 +479,10 @@ static int smb2_usb_get_prop(struct power_supply *psy,
 			rc = smblib_get_prop_usb_present(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_ONLINE:
+		if (smb2_direct_charger_online(chg)) {
+			rc = smblib_get_prop_usb_present(chg, val);
+			break;
+		}
 		rc = smblib_get_prop_usb_online(chg, val);
 		if (!val->intval)
 			break;
@@ -641,6 +665,10 @@ static int smb2_usb_set_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
 		rc = smblib_set_prop_sdp_current_max(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_APSD_RERUN:
+		if (!chg->pd_active && val->intval)
+			smblib_rerun_apsd(chg);
 		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
@@ -1096,7 +1124,10 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		rc = smblib_get_prop_batt_status(chg, val);
+		if (smb2_direct_charger_online(chg))
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else
+			rc = smblib_get_prop_batt_status(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
 		rc = smblib_get_prop_batt_health(chg, val);

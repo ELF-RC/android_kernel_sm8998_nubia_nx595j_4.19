@@ -1,0 +1,17 @@
+Nubia NX595J WP502x direct charger
+
+The WP502x controls the separate NeoCharge path. PMI8998 is the default
+charger and remains responsible for USB detection and PD/QC negotiation.
+
+Required properties:
+- compatible: "nubia,nx595j-wp502x"
+- reg: I2C address (0x0c)
+- vref-supply: 1.8 V reference supply
+- enable-gpios: active-low direct path selection
+- ready-gpios: active-high WP502x adapter/charger status
+- fuel-gauge: phandle to the external battery fuel gauge
+- constant-charge-current-max-microamp: board battery current limit, also
+  bounded by the regulator's configured current and the system charge policy
+
+The PMI8998 charger node may refer to this node with nubia,direct-charger
+to report the shared USB input and battery as online while WP502x charges.

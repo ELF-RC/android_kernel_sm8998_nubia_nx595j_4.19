@@ -70,6 +70,17 @@ config SMB138X_CHARGER
 	  The driver reports the charger status via the power supply framework.
 	  A charger status change triggers an IRQ via the device STAT pin.
 
+config CHARGER_NX595J_WP502X
+	bool "Nubia NX595J WP502x direct charger"
+	depends on QPNP_SMB2=y && I2C_GPIO=y
+	depends on BATTERY_BQ27XXX_I2C
+	select REGMAP_I2C
+	help
+	  Enable the NeoCharge path on the Nubia NX595J, using the
+	  WP502x charger and the separate BQ27520 fuel gauge. The driver
+	  hands off charging only after the WP502x detects a compatible
+	  adapter. PMI8998 continues to handle USB, QC and PD otherwise.
+
 config SMB1390_CHARGE_PUMP_PSY
 	tristate "SMB1390 power supply framework based driver"
 	depends on MFD_I2C_PMIC

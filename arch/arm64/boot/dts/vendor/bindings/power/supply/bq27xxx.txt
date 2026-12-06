@@ -38,6 +38,8 @@ Optional properties:
     + voltage-min-design-microvolt
   Both or neither of the *-full-design-*-hours properties must be set.
   See Documentation/devicetree/bindings/power/supply/battery.txt
+- ti,report-as-bms: Report a battery monitor instead of a second battery
+  on boards with a separate system battery power supply.
 
 Example:
 

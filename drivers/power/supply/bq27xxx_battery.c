@@ -1887,7 +1887,8 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 		return -ENOMEM;
 
 	psy_desc->name = di->name;
-	psy_desc->type = POWER_SUPPLY_TYPE_BATTERY;
+	psy_desc->type = device_property_read_bool(di->dev, "ti,report-as-bms") ?
+			 POWER_SUPPLY_TYPE_BMS : POWER_SUPPLY_TYPE_BATTERY;
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	psy_desc->get_property = bq27xxx_battery_get_property;
