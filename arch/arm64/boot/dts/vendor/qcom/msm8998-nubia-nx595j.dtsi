@@ -40,6 +40,12 @@
 	};
 };
 
+&soc {
+	restart@10ac000 {
+		nubia,panic-reboot;
+	};
+};
+
 &uartblsp2dm1 {
 	status = "okay";
 	pinctrl-names = "default";

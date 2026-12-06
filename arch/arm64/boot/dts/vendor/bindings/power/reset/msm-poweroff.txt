@@ -12,6 +12,9 @@ Required Properties:
 Optional Properties:
 -qcom,force-warm-reboot: Issue a warm reboot, even for the traditional cases
 				where hard reboot is issued.
+-nubia,panic-reboot: With download mode disabled, bypass secure watchdog
+		     debugging and use a warm reset with the Nubia PMIC reason
+		     on kernel panic.
 
 Example:
 

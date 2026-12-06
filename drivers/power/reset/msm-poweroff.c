@@ -54,10 +54,23 @@ static int restart_mode;
 static void *restart_reason;
 static bool scm_pmic_arbiter_disable_supported;
 static bool scm_deassert_ps_hold_supported;
-/* Download mode master kill-switch */
 static void __iomem *msm_ps_hold;
 static phys_addr_t tcsr_boot_misc_detect;
+static bool in_panic;
+static bool force_warm_reboot;
+static bool nubia_panic_reboot;
 static void scm_disable_sdi(void);
+
+static int panic_prep_restart(struct notifier_block *this,
+			      unsigned long event, void *ptr)
+{
+	in_panic = true;
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block panic_blk = {
+	.notifier_call	= panic_prep_restart,
+};
 
 /*
  * Runtime could be only changed value once.
@@ -65,10 +78,10 @@ static void scm_disable_sdi(void);
  * So the SDI cannot be re-enabled when it already by-passed.
  */
 #ifdef CONFIG_QCOM_DLOAD_MODE
+/* Download mode master kill-switch */
 static int download_mode = 1;
 static struct kobject dload_kobj;
 static void *dload_type_addr;
-static int in_panic;
 static int dload_type = SCM_DLOAD_FULLDUMP;
 static void *dload_mode_addr;
 static bool dload_mode_enabled;
@@ -76,7 +89,6 @@ static void *emergency_dload_mode_addr;
 static bool scm_dload_supported;
 #endif
 
-static bool force_warm_reboot;
 #ifdef CONFIG_QCOM_EDL_900E_ENTRY
 static bool dload_sysfs_ready;
 #endif
@@ -199,17 +211,6 @@ static struct kobj_type reset_ktype = {
 	.sysfs_ops	= &reset_sysfs_ops,
 };
 
-static int panic_prep_restart(struct notifier_block *this,
-			      unsigned long event, void *ptr)
-{
-	in_panic = 1;
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block panic_blk = {
-	.notifier_call	= panic_prep_restart,
-};
-
 int scm_set_dload_mode(int arg1, int arg2)
 {
 	struct scm_desc desc = {
@@ -244,6 +245,10 @@ static void set_dload_mode(int on)
 	ret = scm_set_dload_mode(on ? dload_type : 0, 0);
 	if (ret)
 		pr_err("Failed to set secure DLOAD mode: %d\n", ret);
+
+	/* The watchdog can reset the SoC before the final PS_HOLD path. */
+	if (!on && nubia_panic_reboot)
+		scm_disable_sdi();
 
 	dload_mode_enabled = on;
 }
@@ -353,8 +358,6 @@ static void setup_dload_mode_support(void)
 
 	if (scm_is_call_available(SCM_SVC_BOOT, SCM_DLOAD_CMD) > 0)
 		scm_dload_supported = true;
-
-	atomic_notifier_chain_register(&panic_notifier_list, &panic_blk);
 
 	dload_mode_addr = map_prop_mem(DL_MODE_PROP);
 
@@ -581,6 +584,7 @@ static void halt_spmi_pmic_arbiter(void)
 static void msm_restart_prepare(const char *cmd)
 {
 	bool need_warm_reset = false;
+	bool nubia_panic;
 #ifdef CONFIG_QCOM_DLOAD_MODE
 	/* Write download mode flags if we're panic'ing
 	 * Write download mode flags if restart_mode says so
@@ -592,6 +596,8 @@ static void msm_restart_prepare(const char *cmd)
 #else
 	set_dload_mode(0);
 #endif
+
+	nubia_panic = nubia_panic_reboot && in_panic && !cmd && !get_dload_mode();
 
 	if (qpnp_pon_check_hard_reset_stored()) {
 		/* Set warm reset as true when device is in dload mode */
@@ -608,7 +614,7 @@ static void msm_restart_prepare(const char *cmd)
 		pr_info("Forcing a warm reset of the system\n");
 
 	/* Hard reset the PMIC unless memory contents must be maintained. */
-	if (force_warm_reboot || need_warm_reset)
+	if (force_warm_reboot || need_warm_reset || nubia_panic)
 		qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
 	else
 		qpnp_pon_system_pwr_off(PON_POWER_OFF_HARD_RESET);
@@ -652,6 +658,9 @@ static void msm_restart_prepare(const char *cmd)
 			qpnp_pon_set_restart_reason(PON_RESTART_REASON_REBOOT);
 			__raw_writel(0x77665501, restart_reason);
 		}
+	} else if (nubia_panic) {
+		/* Nubia firmware uses the PMIC reason for a panic with no target. */
+		qpnp_pon_set_restart_reason(PON_RESTART_REASON_PANIC);
 	} else {
 		qpnp_pon_set_restart_reason(PON_RESTART_REASON_REBOOT);
 		__raw_writel(0x776655AA, restart_reason);
@@ -761,6 +770,9 @@ static int msm_restart_probe(struct platform_device *pdev)
 	if (mem)
 		tcsr_boot_misc_detect = mem->start;
 
+	nubia_panic_reboot = of_property_read_bool(dev->of_node,
+						  "nubia,panic-reboot");
+	atomic_notifier_chain_register(&panic_notifier_list, &panic_blk);
 	pm_power_off = do_msm_poweroff;
 	arm_pm_restart = do_msm_restart;
 
@@ -772,7 +784,7 @@ static int msm_restart_probe(struct platform_device *pdev)
 
 #ifdef CONFIG_QCOM_DLOAD_MODE
 	set_dload_mode(download_mode);
-	if (!download_mode)
+	if (!download_mode && !nubia_panic_reboot)
 		scm_disable_sdi();
 #else
 	set_dload_mode(0);
