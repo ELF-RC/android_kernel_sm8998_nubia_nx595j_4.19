@@ -8,6 +8,38 @@
  * ac2f05c972702e487d9b46f078aca8bc0f9bcc7f.
  */
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+&soc {
+	gpio_keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&nx595j_volume_up>;
+
+		/* Power and volume-down are handled by the PM8998 PON. */
+		vol_up {
+			label = "volume_up";
+			gpios = <&pm8998_gpios 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			wakeup-source;
+			debounce-interval = <15>;
+		};
+	};
+};
+
+&pm8998_gpios {
+	nx595j_volume_up: volume-up-state {
+		pins = "gpio6";
+		function = "normal";
+		power-source = <0>;
+		bias-pull-up;
+		input-enable;
+		output-disable;
+	};
+};
+
 &firmware {
 	android {
 		/* Let first-stage init use the ramdisk's /fstab.qcom. */
