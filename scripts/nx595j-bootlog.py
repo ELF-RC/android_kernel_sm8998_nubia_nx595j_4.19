@@ -10,6 +10,8 @@ import zlib
 
 BLOCK_SIZE = 4096
 SLOTS = 4
+MIN_SIZE = 16 * 1024**2
+MAX_SIZE = 512 * 1024**2
 HEADER = struct.Struct("<8sQIIII")
 CRC_OFFSET = 24
 MAGIC = b"NX595JL1"
@@ -63,6 +65,8 @@ def write_boot(image, start, slot_blocks, boot, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="complete raw partition image")
+    parser.add_argument("--layout-size", type=int, metavar="BYTES",
+                        help="original partition size when reading logs from before a resize")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--list", action="store_true", help="list saved boot numbers")
     selection.add_argument("--boot", type=int, help="extract a boot number (default: newest)")
@@ -71,8 +75,12 @@ def main():
     try:
         with open(args.image, "rb") as image:
             size = image.seek(0, 2)
-            if not 16 * 1024**2 <= size <= 64 * 1024**2:
-                parser.error("expected a complete 16 to 64 MiB partition image")
+            if not MIN_SIZE <= size <= MAX_SIZE:
+                parser.error("expected a complete 16 to 512 MiB partition image")
+            if args.layout_size is not None:
+                if not MIN_SIZE <= args.layout_size <= size:
+                    parser.error("--layout-size must be between 16 MiB and the image size")
+                size = args.layout_size
             slot_blocks = size // (BLOCK_SIZE * SLOTS)
             boots = read_boots(image, slot_blocks)
             if not boots:

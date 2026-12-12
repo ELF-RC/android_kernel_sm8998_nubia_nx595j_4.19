@@ -311,7 +311,7 @@ static int __init nx595j_bootlog_init(void)
 	if (!parent || !bdev->bd_part || !bdev->bd_part->partno ||
 	    !bdev->bd_part->info ||
 	    strcmp(bdev->bd_part->info->volname, "nx595j-bootlog") ||
-	    size < SZ_16M || size > SZ_64M || bdev_read_only(bdev) ||
+	    size < SZ_16M || size > SZ_512M || bdev_read_only(bdev) ||
 	    bdev_logical_block_size(bdev) > SZ_4K) {
 		rc = -EINVAL;
 		goto put_bdev;

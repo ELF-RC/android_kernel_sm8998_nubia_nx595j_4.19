@@ -6,7 +6,7 @@ Required properties:
 - nubia,storage: Phandle to the internal UFS controller.
 
 Pass nx595j_bootlog=1 to enable logging. Use a dedicated raw GPT partition
-labeled nx595j-bootlog on this controller, between 16 and 64 MiB. Start
+labeled nx595j-bootlog on this controller, between 16 and 512 MiB. Start
 with a zero-filled partition. The kernel saves four boot sessions; each
 retains its first record and rolls over the rest.
 
@@ -21,3 +21,5 @@ history available when UFS first becomes ready.
 Read a complete copy of the partition and run
 python3 scripts/nx595j-bootlog.py <image>. Use --list to find an earlier
 session and --boot <number> to extract it.
+After growing a partition, --layout-size <old bytes> reads surviving
+records written at the previous size.
