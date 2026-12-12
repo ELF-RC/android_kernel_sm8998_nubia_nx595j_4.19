@@ -11,6 +11,9 @@
 #include <dt-bindings/gpio/gpio.h>
 
 &pmi8998_charger {
+	/* Select the normal path before PD/QC can start, including warm boots. */
+	pinctrl-names = "default";
+	pinctrl-0 = <&wp502x_control_pins>;
 	qcom,fcc-max-ua = <2150000>;
 	qcom,fv-max-uv = <4400000>;
 	qcom,usb-icl-ua = <2000000>;
@@ -79,8 +82,6 @@
 		nx595j_wp502x: charger@c {
 			compatible = "nubia,nx595j-wp502x";
 			reg = <0xc>;
-			pinctrl-names = "default";
-			pinctrl-0 = <&wp502x_control_pins>;
 			vref-supply = <&wp502x_vref>;
 			enable-gpios = <&pmi8998_gpios 6 GPIO_ACTIVE_LOW>;
 			ready-gpios = <&pmi8998_gpios 3 GPIO_ACTIVE_HIGH>;
