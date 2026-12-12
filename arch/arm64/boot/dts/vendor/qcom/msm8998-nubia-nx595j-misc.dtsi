@@ -12,6 +12,11 @@
 #include <dt-bindings/input/input.h>
 
 &soc {
+	bootlog {
+		compatible = "nubia,nx595j-bootlog";
+		nubia,storage = <&ufs1>;
+	};
+
 	gpio_keys {
 		compatible = "gpio-keys";
 		label = "gpio-keys";
