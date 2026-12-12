@@ -116,7 +116,9 @@ jobs:
           fi
           make "${build_args[@]}" Image.gz-dtb
 
-      - name: Repack and sign boot image
+      - name: Repack and sign boot images
+        env:
+          WITH_KERNELSU: ${{ matrix.kernelsu }}
         run: |
           pack="$(mktemp -d "$RUNNER_TEMP/nx595j-boot.XXXXXX")"
           cd "$pack"
@@ -138,19 +140,42 @@ jobs:
           cd "$pack"
           "$magiskboot" unpack -h stock.img
           cp split/kernel split/kernel_dtb .
-          "$magiskboot" repack stock.img boot-unsigned.img
 
-          image_name="bootimg-$LOCALVERSION_NAME-$TAG-$(date -u +%Y%m%d).img"
+          build_date="$(date -u +%Y%m%d)"
           signer="$GITHUB_WORKSPACE/.github/tools/boot_signer-linux-amd64"
-          "$signer" /boot boot-unsigned.img "$GITHUB_WORKSPACE/$image_name"
-          "$signer" -verify "$GITHUB_WORKSPACE/$image_name"
+          pack_boot() {
+            local image_path="$GITHUB_WORKSPACE/$1"
+            "$magiskboot" repack stock.img boot-unsigned.img
+            "$signer" /boot boot-unsigned.img "$image_path"
+            "$signer" -verify "$image_path"
+            sha256sum "$image_path"
+          }
+
+          image_name="bootimg-$LOCALVERSION_NAME-$TAG-$build_date.img"
+          pack_boot "$image_name"
           echo "IMAGE_NAME=$image_name" >> "$GITHUB_ENV"
-          sha256sum "$GITHUB_WORKSPACE/$image_name"
+
+          if [ "$WITH_KERNELSU" = true ]; then
+            sed -i '/^cmdline=/s/$/ androidboot.selinux=permissive/' header
+            grep -q '^cmdline=.* androidboot\.selinux=permissive$' header
+            dev_image_name="bootimg-$LOCALVERSION_NAME-dev-$build_date.img"
+            pack_boot "$dev_image_name"
+            echo "DEV_IMAGE_NAME=$dev_image_name" >> "$GITHUB_ENV"
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.IMAGE_NAME }}
           path: ${{ env.IMAGE_NAME }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload dev artifact
+        if: matrix.kernelsu
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DEV_IMAGE_NAME }}
+          path: ${{ env.DEV_IMAGE_NAME }}
           if-no-files-found: error
           retention-days: 1
