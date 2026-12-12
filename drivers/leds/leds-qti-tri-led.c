@@ -844,6 +844,12 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 							led->label, rc);
 			return rc;
 		}
+		if (chip->nubia && led->id == 0) {
+			rc = devm_device_add_class_alias(chip->dev, led->cdev.dev,
+							 "red");
+			if (rc && rc != -EEXIST)
+				dev_warn(chip->dev, "Could not add red LED alias: %d\n", rc);
+		}
 	}
 
 	return 0;

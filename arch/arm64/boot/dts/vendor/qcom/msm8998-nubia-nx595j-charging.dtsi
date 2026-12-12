@@ -19,6 +19,11 @@
 	nubia,charge-full-gauge = <&pmi8998_fg>;
 };
 
+/* Factory NX595J kernels use WP502x instead of this reference-board slave. */
+&smb138x {
+	status = "disabled";
+};
+
 /*
  * NeoCharge uses a separate GPIO I2C bus on PMI8998. The pins and
  * external fuel gauge below match the NX595J V3.32 factory DTBs.

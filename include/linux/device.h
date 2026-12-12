@@ -486,6 +486,8 @@ struct class_compat *class_compat_register(const char *name);
 void class_compat_unregister(struct class_compat *cls);
 int class_compat_create_link(struct class_compat *cls, struct device *dev,
 			     struct device *device_link);
+int devm_device_add_class_alias(struct device *owner, struct device *dev,
+				const char *name);
 void class_compat_remove_link(struct class_compat *cls, struct device *dev,
 			      struct device *device_link);
 

@@ -15,3 +15,6 @@ Required properties:
 
 The PMI8998 charger node may refer to this node with nubia,direct-charger
 to report the shared USB input and battery as online while WP502x charges.
+The PMI8998 holds the input at the 5 V setting while the WP502x path is
+selected. PD and QC voltage changes wait until the WP502x returns to
+normal mode.

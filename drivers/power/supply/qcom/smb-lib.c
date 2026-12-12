@@ -423,8 +423,8 @@ int smblib_set_dc_suspend(struct smb_charger *chg, bool suspend)
 	return rc;
 }
 
-static int smblib_set_adapter_allowance(struct smb_charger *chg,
-					u8 allowed_voltage)
+static int smblib_write_adapter_allowance(struct smb_charger *chg,
+					  u8 allowed_voltage)
 {
 	int rc = 0;
 
@@ -452,6 +452,26 @@ static int smblib_set_adapter_allowance(struct smb_charger *chg,
 		return rc;
 	}
 
+	return rc;
+}
+
+static int smblib_set_adapter_allowance(struct smb_charger *chg,
+					u8 allowed_voltage)
+{
+	int rc;
+
+	mutex_lock(&chg->vbus_lock);
+	if (chg->wp502x_holds_5v &&
+	    allowed_voltage == USBIN_ADAPTER_ALLOW_5V_OR_9V_TO_12V) {
+		/* Cable removal restores the default once the direct path is off. */
+		chg->wp502x_saved_allowance = allowed_voltage;
+		rc = 0;
+	} else if (chg->wp502x_holds_5v) {
+		rc = allowed_voltage == USBIN_ADAPTER_ALLOW_5V ? 0 : -EBUSY;
+	} else {
+		rc = smblib_write_adapter_allowance(chg, allowed_voltage);
+	}
+	mutex_unlock(&chg->vbus_lock);
 	return rc;
 }
 
@@ -582,6 +602,9 @@ void smblib_rerun_apsd(struct smb_charger *chg)
 {
 	int rc;
 
+	if (READ_ONCE(chg->wp502x_holds_5v))
+		return;
+
 	smblib_dbg(chg, PR_MISC, "re-running APSD\n");
 	if (chg->wa_flags & QC_AUTH_INTERRUPT_WA_BIT) {
 		rc = smblib_masked_write(chg,
@@ -620,6 +643,18 @@ static const struct apsd_result *smblib_update_usb_type(struct smb_charger *chg)
 	return apsd_result;
 }
 
+static void smblib_cache_supply(struct power_supply **supply, const char *name)
+{
+	struct power_supply *psy;
+
+	if (READ_ONCE(*supply))
+		return;
+
+	psy = power_supply_get_by_name(name);
+	if (psy && cmpxchg(supply, NULL, psy))
+		power_supply_put(psy);
+}
+
 static int smblib_notifier_call(struct notifier_block *nb,
 		unsigned long ev, void *v)
 {
@@ -627,14 +662,13 @@ static int smblib_notifier_call(struct notifier_block *nb,
 	struct smb_charger *chg = container_of(nb, struct smb_charger, nb);
 
 	if (!strcmp(psy->desc->name, "bms")) {
-		if (!chg->bms_psy)
-			chg->bms_psy = psy;
+		smblib_cache_supply(&chg->bms_psy, "bms");
 		if (ev == PSY_EVENT_PROP_CHANGED)
 			schedule_work(&chg->bms_update_work);
 	}
 
 	if (!chg->pl.psy && !strcmp(psy->desc->name, "parallel")) {
-		chg->pl.psy = psy;
+		smblib_cache_supply(&chg->pl.psy, "parallel");
 		schedule_work(&chg->pl_update_work);
 	}
 
@@ -1324,7 +1358,9 @@ static int smblib_hvdcp_enable_vote_callback(struct votable *votable,
 	u8 stat;
 
 	/* vote to enable/disable HW autonomous INOV */
-	vote(chg->hvdcp_hw_inov_dis_votable, client, !hvdcp_enable, 0);
+	rc = vote(chg->hvdcp_hw_inov_dis_votable, client, !hvdcp_enable, 0);
+	if (rc)
+		return rc;
 
 	/*
 	 * Disable the autonomous bit and auth bit for disabling hvdcp.
@@ -1361,10 +1397,8 @@ static int smblib_hvdcp_disable_indirect_vote_callback(struct votable *votable,
 {
 	struct smb_charger *chg = data;
 
-	vote(chg->hvdcp_enable_votable, HVDCP_INDIRECT_VOTER,
-			!hvdcp_disable, 0);
-
-	return 0;
+	return vote(chg->hvdcp_enable_votable, HVDCP_INDIRECT_VOTER,
+		    !hvdcp_disable, 0);
 }
 
 static int smblib_apsd_disable_vote_callback(struct votable *votable,
@@ -2269,7 +2303,7 @@ static int smblib_force_vbus_voltage(struct smb_charger *chg, u8 val)
 	return rc;
 }
 
-int smblib_dp_dm(struct smb_charger *chg, int val)
+static int smblib_dp_dm_locked(struct smb_charger *chg, int val)
 {
 	int target_icl_ua, rc = 0;
 	union power_supply_propval pval;
@@ -2344,6 +2378,26 @@ int smblib_dp_dm(struct smb_charger *chg, int val)
 		break;
 	}
 
+	return rc;
+}
+
+int smblib_dp_dm(struct smb_charger *chg, int val)
+{
+	int rc;
+
+	mutex_lock(&chg->vbus_lock);
+	if ((chg->wp502x_holds_5v ||
+	     (chg->pd_active &&
+	      of_property_read_bool(chg->dev->of_node, "nubia,direct-charger"))) &&
+	    (val == POWER_SUPPLY_DP_DM_DP_PULSE ||
+	     val == POWER_SUPPLY_DP_DM_DM_PULSE ||
+	     val == POWER_SUPPLY_DP_DM_FORCE_5V ||
+	     val == POWER_SUPPLY_DP_DM_FORCE_9V ||
+	     val == POWER_SUPPLY_DP_DM_FORCE_12V))
+		rc = -EBUSY;
+	else
+		rc = smblib_dp_dm_locked(chg, val);
+	mutex_unlock(&chg->vbus_lock);
 	return rc;
 }
 
@@ -3047,6 +3101,7 @@ static int __smblib_set_prop_pd_active(struct smb_charger *chg, bool pd_active)
 		if (rc < 0)
 			smblib_err(chg, "Couldn't unvote USB_PSY rc=%d\n", rc);
 	} else {
+		vote(chg->hvdcp_disable_votable_indirect, PD_VOTER, false, 0);
 		rc = smblib_read(chg, APSD_STATUS_REG, &stat);
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't read APSD status rc=%d\n",
@@ -3089,10 +3144,119 @@ static int __smblib_set_prop_pd_active(struct smb_charger *chg, bool pd_active)
 int smblib_set_prop_pd_active(struct smb_charger *chg,
 			      const union power_supply_propval *val)
 {
-	if (!get_effective_result(chg->pd_allowed_votable))
-		return -EINVAL;
+	int rc;
 
-	return __smblib_set_prop_pd_active(chg, val->intval);
+	mutex_lock(&chg->vbus_lock);
+	if (chg->wp502x_holds_5v && val->intval)
+		rc = -EBUSY;
+	else if (!get_effective_result(chg->pd_allowed_votable))
+		rc = -EINVAL;
+	else if (val->intval &&
+		 of_property_read_bool(chg->dev->of_node, "nubia,direct-charger")) {
+		rc = vote(chg->hvdcp_disable_votable_indirect, PD_VOTER, true, 0);
+		if (!rc)
+			rc = __smblib_set_prop_pd_active(chg, true);
+	} else {
+		rc = __smblib_set_prop_pd_active(chg, val->intval);
+	}
+	mutex_unlock(&chg->vbus_lock);
+	return rc;
+}
+
+static void smblib_wp502x_unvote(struct smb_charger *chg)
+{
+	vote(chg->apsd_disable_votable, WP502X_VOTER, false, 0);
+	vote(chg->hvdcp_disable_votable_indirect, WP502X_VOTER, false, 0);
+	vote(chg->pd_disallowed_votable_indirect, WP502X_VOTER, false, 0);
+}
+
+static int smblib_wp502x_claim_5v(struct smb_charger *chg)
+{
+	const u8 hvdcp = AUTO_SRC_DETECT_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+			 HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT;
+	union power_supply_propval voltage;
+	u8 status;
+	int rc;
+
+	if (chg->pd_active || chg->pd_hard_reset || chg->pr_swap_in_progress)
+		return -EBUSY;
+
+	/* A preliminary DCP result can still turn into QC. */
+	rc = smblib_read(chg, APSD_STATUS_REG, &status);
+	if (rc)
+		return rc;
+	if (!(status & HVDCP_CHECK_TIMEOUT_BIT) ||
+	    (status & QC_CHARGER_BIT) ||
+	    smblib_get_apsd_result(chg)->pst != POWER_SUPPLY_TYPE_USB_DCP)
+		return -EAGAIN;
+
+	rc = smblib_read(chg, USBIN_ADAPTER_ALLOW_CFG_REG,
+			 &chg->wp502x_saved_allowance);
+	if (rc)
+		return rc;
+	WRITE_ONCE(chg->wp502x_holds_5v, true);
+	rc = vote(chg->pd_disallowed_votable_indirect, WP502X_VOTER, true, 0);
+	if (rc)
+		goto unvote;
+	rc = vote(chg->hvdcp_disable_votable_indirect, WP502X_VOTER, true, 0);
+	if (rc)
+		goto unvote;
+	rc = vote(chg->apsd_disable_votable, WP502X_VOTER, true, 0);
+	if (rc)
+		goto unvote;
+
+	/* Reject the handoff unless the hardware actually stopped detection. */
+	rc = smblib_read(chg, USBIN_OPTIONS_1_CFG_REG, &status);
+	if (rc)
+		goto unvote;
+	if (status & hvdcp) {
+		rc = -EBUSY;
+		goto unvote;
+	}
+	rc = smblib_get_prop_usb_voltage_now(chg, &voltage);
+	if (rc)
+		goto unvote;
+	if (voltage.intval < WP502X_VBUS_MIN_UV ||
+	    voltage.intval > WP502X_VBUS_MAX_UV) {
+		rc = -EBUSY;
+		goto unvote;
+	}
+	rc = smblib_write_adapter_allowance(chg, USBIN_ADAPTER_ALLOW_5V);
+	if (rc)
+		goto unvote;
+	rc = smblib_read(chg, USBIN_ADAPTER_ALLOW_CFG_REG, &status);
+	if (!rc && (status & USBIN_ADAPTER_ALLOW_MASK) == USBIN_ADAPTER_ALLOW_5V)
+		return 0;
+
+	smblib_write_adapter_allowance(chg, chg->wp502x_saved_allowance);
+	rc = rc ?: -EIO;
+unvote:
+	WRITE_ONCE(chg->wp502x_holds_5v, false);
+	smblib_wp502x_unvote(chg);
+	return rc;
+}
+
+int smblib_wp502x_hold_5v(struct smb_charger *chg, bool hold)
+{
+	int rc = 0;
+
+	mutex_lock(&chg->vbus_lock);
+	if (chg->wp502x_holds_5v == hold)
+		goto unlock;
+
+	if (hold) {
+		rc = smblib_wp502x_claim_5v(chg);
+	} else {
+		rc = smblib_write_adapter_allowance(chg,
+						    chg->wp502x_saved_allowance);
+		if (!rc) {
+			WRITE_ONCE(chg->wp502x_holds_5v, false);
+			smblib_wp502x_unvote(chg);
+		}
+	}
+unlock:
+	mutex_unlock(&chg->vbus_lock);
+	return rc;
 }
 
 int smblib_set_prop_ship_mode(struct smb_charger *chg,
@@ -4398,6 +4562,7 @@ static void smblib_handle_typec_removal(struct smb_charger *chg)
 	/* reset hvdcp voters */
 	vote(chg->hvdcp_disable_votable_indirect, VBUS_CC_SHORT_VOTER, true, 0);
 	vote(chg->hvdcp_disable_votable_indirect, PD_INACTIVE_VOTER, true, 0);
+	vote(chg->hvdcp_disable_votable_indirect, PD_VOTER, false, 0);
 	vote(chg->hvdcp_hw_inov_dis_votable, OV_VOTER, false, 0);
 
 	/* reset power delivery voters */
@@ -5403,27 +5568,31 @@ static int smblib_create_votables(struct smb_charger *chg)
 
 static void smblib_destroy_votables(struct smb_charger *chg)
 {
-	if (chg->dc_suspend_votable)
+	if (!IS_ERR_OR_NULL(chg->dc_suspend_votable))
 		destroy_votable(chg->dc_suspend_votable);
-	if (chg->usb_icl_votable)
-		destroy_votable(chg->usb_icl_votable);
-	if (chg->dc_icl_votable)
+	if (!IS_ERR_OR_NULL(chg->dc_icl_votable))
 		destroy_votable(chg->dc_icl_votable);
-	if (chg->pd_disallowed_votable_indirect)
+	if (!IS_ERR_OR_NULL(chg->pd_disallowed_votable_indirect))
 		destroy_votable(chg->pd_disallowed_votable_indirect);
-	if (chg->pd_allowed_votable)
+	if (!IS_ERR_OR_NULL(chg->pd_allowed_votable))
 		destroy_votable(chg->pd_allowed_votable);
-	if (chg->awake_votable)
+	if (!IS_ERR_OR_NULL(chg->awake_votable))
 		destroy_votable(chg->awake_votable);
-	if (chg->chg_disable_votable)
+	if (!IS_ERR_OR_NULL(chg->chg_disable_votable))
 		destroy_votable(chg->chg_disable_votable);
-	if (chg->apsd_disable_votable)
+	if (!IS_ERR_OR_NULL(chg->apsd_disable_votable))
 		destroy_votable(chg->apsd_disable_votable);
-	if (chg->hvdcp_hw_inov_dis_votable)
+	if (!IS_ERR_OR_NULL(chg->hvdcp_disable_votable_indirect))
+		destroy_votable(chg->hvdcp_disable_votable_indirect);
+	if (!IS_ERR_OR_NULL(chg->hvdcp_enable_votable))
+		destroy_votable(chg->hvdcp_enable_votable);
+	if (!IS_ERR_OR_NULL(chg->hvdcp_hw_inov_dis_votable))
 		destroy_votable(chg->hvdcp_hw_inov_dis_votable);
-	if (chg->typec_irq_disable_votable)
+	if (!IS_ERR_OR_NULL(chg->usb_irq_enable_votable))
+		destroy_votable(chg->usb_irq_enable_votable);
+	if (!IS_ERR_OR_NULL(chg->typec_irq_disable_votable))
 		destroy_votable(chg->typec_irq_disable_votable);
-	if (chg->disable_power_role_switch)
+	if (!IS_ERR_OR_NULL(chg->disable_power_role_switch))
 		destroy_votable(chg->disable_power_role_switch);
 }
 
@@ -5447,6 +5616,7 @@ int smblib_init(struct smb_charger *chg)
 
 	mutex_init(&chg->lock);
 	mutex_init(&chg->write_lock);
+	mutex_init(&chg->vbus_lock);
 	mutex_init(&chg->otg_oc_lock);
 	mutex_init(&chg->vconn_oc_lock);
 	INIT_WORK(&chg->bms_update_work, bms_update_work);
@@ -5480,33 +5650,30 @@ int smblib_init(struct smb_charger *chg)
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't init qcom_step_chg_init rc=%d\n",
 				rc);
-			return rc;
+			goto deinit_batt;
 		}
 
 		rc = smblib_create_votables(chg);
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't create votables rc=%d\n",
 				rc);
-			return rc;
+			goto destroy_votables;
 		}
 
-		rc = smblib_register_notifier(chg);
-		if (rc < 0) {
-			smblib_err(chg,
-				"Couldn't register notifier rc=%d\n", rc);
-			return rc;
-		}
-
-		chg->bms_psy = power_supply_get_by_name("bms");
 		chg->pl.psy = power_supply_get_by_name("parallel");
 		if (chg->pl.psy) {
 			rc = smblib_stat_sw_override_cfg(chg, false);
 			if (rc < 0) {
 				smblib_err(chg,
 					"Couldn't config stat sw rc=%d\n", rc);
-				return rc;
+				goto put_parallel;
 			}
 		}
+		rc = smblib_register_notifier(chg);
+		if (rc < 0)
+			goto put_parallel;
+
+		smblib_cache_supply(&chg->bms_psy, "bms");
 		break;
 	case PARALLEL_SLAVE:
 		break;
@@ -5516,29 +5683,52 @@ int smblib_init(struct smb_charger *chg)
 	}
 
 	return rc;
+
+put_parallel:
+	if (chg->pl.psy)
+		power_supply_put(chg->pl.psy);
+destroy_votables:
+	qcom_step_chg_deinit();
+	smblib_destroy_votables(chg);
+deinit_batt:
+	qcom_batt_deinit();
+	return rc;
+}
+
+void smblib_cancel_work(struct smb_charger *chg)
+{
+	if (chg->mode != PARALLEL_MASTER || !chg->nb.notifier_call)
+		return;
+
+	power_supply_unreg_notifier(&chg->nb);
+	chg->nb.notifier_call = NULL;
+	cancel_work_sync(&chg->bms_update_work);
+	cancel_work_sync(&chg->pl_update_work);
+	cancel_work_sync(&chg->rdstd_cc2_detach_work);
+	cancel_delayed_work_sync(&chg->hvdcp_detect_work);
+	cancel_delayed_work_sync(&chg->clear_hdc_work);
+	cancel_work_sync(&chg->otg_oc_work);
+	cancel_work_sync(&chg->vconn_oc_work);
+	cancel_delayed_work_sync(&chg->otg_ss_done_work);
+	cancel_delayed_work_sync(&chg->icl_change_work);
+	cancel_delayed_work_sync(&chg->pl_enable_work);
+	cancel_work_sync(&chg->legacy_detection_work);
+	cancel_delayed_work_sync(&chg->uusb_otg_work);
+	cancel_delayed_work_sync(&chg->bb_removal_work);
 }
 
 int smblib_deinit(struct smb_charger *chg)
 {
 	switch (chg->mode) {
 	case PARALLEL_MASTER:
-		cancel_work_sync(&chg->bms_update_work);
-		cancel_work_sync(&chg->pl_update_work);
-		cancel_work_sync(&chg->rdstd_cc2_detach_work);
-		cancel_delayed_work_sync(&chg->hvdcp_detect_work);
-		cancel_delayed_work_sync(&chg->clear_hdc_work);
-		cancel_work_sync(&chg->otg_oc_work);
-		cancel_work_sync(&chg->vconn_oc_work);
-		cancel_delayed_work_sync(&chg->otg_ss_done_work);
-		cancel_delayed_work_sync(&chg->icl_change_work);
-		cancel_delayed_work_sync(&chg->pl_enable_work);
-		cancel_work_sync(&chg->legacy_detection_work);
-		cancel_delayed_work_sync(&chg->uusb_otg_work);
-		cancel_delayed_work_sync(&chg->bb_removal_work);
-		power_supply_unreg_notifier(&chg->nb);
-		smblib_destroy_votables(chg);
+		smblib_cancel_work(chg);
 		qcom_step_chg_deinit();
 		qcom_batt_deinit();
+		smblib_destroy_votables(chg);
+		if (chg->bms_psy)
+			power_supply_put(chg->bms_psy);
+		if (chg->pl.psy)
+			power_supply_put(chg->pl.psy);
 		break;
 	case PARALLEL_SLAVE:
 		break;

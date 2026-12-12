@@ -18,6 +18,7 @@
 
 &pmi8998_pdphy {
 	qcom,legacy-dual-role-usb;
+	qcom,max-sink-voltage-uv = <12000000>;
 };
 #include "msm8998-nubia-nx595j-wifi.dtsi"
 

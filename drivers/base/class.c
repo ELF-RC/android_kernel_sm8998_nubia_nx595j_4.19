@@ -551,6 +551,56 @@ int class_compat_create_link(struct class_compat *cls, struct device *dev,
 }
 EXPORT_SYMBOL_GPL(class_compat_create_link);
 
+struct device_class_alias {
+	struct device *dev;
+	char name[];
+};
+
+static void device_class_alias_release(void *data)
+{
+	struct device_class_alias *alias = data;
+	struct device *dev = alias->dev;
+
+	sysfs_delete_link(&dev->class->p->subsys.kobj, &dev->kobj, alias->name);
+	put_device(dev);
+}
+
+/**
+ * devm_device_add_class_alias - add a second sysfs class name for a device
+ * @owner: device managing the lifetime of the alias
+ * @dev: already registered class device
+ * @name: additional name under the device's class directory
+ *
+ * The owner must release the alias before unregistering the class device.
+ */
+int devm_device_add_class_alias(struct device *owner, struct device *dev,
+				const char *name)
+{
+	struct device_class_alias *alias;
+	size_t len;
+	int ret;
+
+	if (!dev->class || !device_is_registered(dev))
+		return -EINVAL;
+
+	len = strlen(name) + 1;
+	alias = devm_kmalloc(owner, sizeof(*alias) + len, GFP_KERNEL);
+	if (!alias)
+		return -ENOMEM;
+
+	alias->dev = get_device(dev);
+	memcpy(alias->name, name, len);
+	ret = sysfs_create_link(&dev->class->p->subsys.kobj, &dev->kobj, name);
+	if (ret) {
+		put_device(dev);
+		devm_kfree(owner, alias);
+		return ret;
+	}
+
+	return devm_add_action_or_reset(owner, device_class_alias_release, alias);
+}
+EXPORT_SYMBOL_GPL(devm_device_add_class_alias);
+
 /**
  * class_compat_remove_link - remove a compatibility class device link to
  *			      a bus device

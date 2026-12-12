@@ -1049,9 +1049,9 @@ void qcom_step_chg_deinit(void)
 	if (!chip)
 		return;
 
+	power_supply_unreg_notifier(&chip->nb);
 	cancel_delayed_work_sync(&chip->status_change_work);
 	cancel_delayed_work_sync(&chip->get_config_work);
-	power_supply_unreg_notifier(&chip->nb);
 	wakeup_source_unregister(chip->step_chg_ws);
 	the_chip = NULL;
 }

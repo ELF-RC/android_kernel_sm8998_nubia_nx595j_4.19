@@ -18,6 +18,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
+#include "smb-lib.h"
 
 #define WP502X_MODE_REG			0x00
 #define WP502X_CURRENT_REG		0x01
@@ -35,7 +36,6 @@
 #define WP502X_MIN_CURRENT_UA		2000000
 #define WP502X_IDENTIFY_MS		4500
 #define WP502X_MONITOR_MS		1000
-#define WP502X_VOTER			"WP502X_VOTER"
 
 struct wp502x {
 	struct device *dev;
@@ -46,9 +46,6 @@ struct wp502x {
 	struct power_supply *battery;
 	struct power_supply *gauge;
 	struct power_supply *psy;
-	struct votable *pd_disallowed;
-	struct votable *hvdcp_disabled;
-	struct votable *apsd_disabled;
 	struct votable *usb_icl;
 	struct votable *parallel_disabled;
 	struct votable *float_voltage;
@@ -89,9 +86,27 @@ static int wp502x_write_checked(struct wp502x *chip, unsigned int reg,
 	return readback == value ? 0 : -EIO;
 }
 
+static int wp502x_hold_5v(struct wp502x *chip, bool hold)
+{
+	const union power_supply_propval limit = { .intval = hold ? WP502X_VBUS_UV : 0 };
+
+	return power_supply_set_property(chip->usb, POWER_SUPPLY_PROP_VOLTAGE_MAX_LIMIT,
+					 &limit);
+}
+
+static bool wp502x_vbus_safe(struct wp502x *chip)
+{
+	int voltage = wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW);
+
+	return voltage >= WP502X_VBUS_MIN_UV && voltage <= WP502X_VBUS_MAX_UV;
+}
+
 static int wp502x_set_mode(struct wp502x *chip, unsigned int mode)
 {
 	int ret;
+
+	if (mode != WP502X_NORMAL && !wp502x_vbus_safe(chip))
+		return -ERANGE;
 
 	ret = gpiod_direction_output(chip->enable, mode != WP502X_NORMAL);
 	if (ret)
@@ -116,8 +131,7 @@ static int wp502x_current_limit(struct wp502x *chip)
 	    get_effective_result(chip->float_voltage) < WP502X_FLOAT_UV)
 		return 0;
 
-	voltage = wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW);
-	if (voltage < 4200000 || voltage > 5500000)
+	if (!wp502x_vbus_safe(chip))
 		return 0;
 
 	temperature = wp502x_read_supply(chip->battery, POWER_SUPPLY_PROP_TEMP);
@@ -152,31 +166,35 @@ static void wp502x_notify(struct wp502x *chip)
 static int wp502x_return_to_pmi(struct wp502x *chip, bool rerun_detection)
 {
 	union power_supply_propval rerun = { .intval = 1 };
-	int gpio_ret, ret;
+	int ret;
 
 	WRITE_ONCE(chip->online, false);
-	gpio_ret = gpiod_direction_output(chip->enable, 0);
+	ret = gpiod_direction_output(chip->enable, 0);
+	if (ret)
+		goto retry;
 	usleep_range(10000, 11000);
+	/* An unplugged WP502x may be unpowered, but its mode pin is inactive. */
 	ret = wp502x_write_checked(chip, WP502X_MODE_REG, WP502X_NORMAL);
-	if (gpio_ret && ret) {
-		dev_err_ratelimited(chip->dev, "Failed to switch off direct charging: %d/%d\n",
-				    gpio_ret, ret);
-		chip->mode = WP502X_RECOVERING;
-		return ret;
-	}
+	if (ret && wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_PRESENT) != 0)
+		goto retry;
+	ret = wp502x_hold_5v(chip, false);
+	if (ret)
+		goto retry;
 
 	chip->mode = WP502X_NORMAL;
 	vote(chip->usb_icl, WP502X_VOTER, false, 0);
 	vote(chip->parallel_disabled, WP502X_VOTER, false, 0);
-	vote(chip->apsd_disabled, WP502X_VOTER, false, 0);
-	vote(chip->hvdcp_disabled, WP502X_VOTER, false, 0);
-	vote(chip->pd_disallowed, WP502X_VOTER, false, 0);
 	if (rerun_detection)
 		power_supply_set_property(chip->usb, POWER_SUPPLY_PROP_APSD_RERUN,
 					  &rerun);
 	pm_relax(chip->dev);
 	wp502x_notify(chip);
 	return 0;
+
+retry:
+	dev_err_ratelimited(chip->dev, "Could not release direct charging: %d\n", ret);
+	chip->mode = WP502X_RECOVERING;
+	return ret;
 }
 
 static int wp502x_identify(struct wp502x *chip, int limit)
@@ -185,14 +203,6 @@ static int wp502x_identify(struct wp502x *chip, int limit)
 
 	chip->tried = true;
 	pm_stay_awake(chip->dev);
-	ret = vote(chip->pd_disallowed, WP502X_VOTER, true, 0);
-	if (ret)
-		return ret;
-	ret = vote(chip->hvdcp_disabled, WP502X_VOTER, true, 0);
-	if (ret)
-		return ret;
-	if (wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_PD_ACTIVE) != 0)
-		return -EBUSY;
 
 	ret = wp502x_write_checked(chip, WP502X_CURRENT_REG,
 				   limit / WP502X_CURRENT_STEP_UA);
@@ -212,9 +222,6 @@ static int wp502x_start_direct(struct wp502x *chip)
 {
 	int ret;
 
-	ret = vote(chip->apsd_disabled, WP502X_VOTER, true, 0);
-	if (ret)
-		return ret;
 	ret = vote(chip->parallel_disabled, WP502X_VOTER, true, 0);
 	if (ret)
 		return ret;
@@ -252,7 +259,7 @@ static void wp502x_monitor(struct work_struct *work)
 
 	switch (chip->mode) {
 	case WP502X_NORMAL:
-		if (!limit)
+		if (!limit || wp502x_hold_5v(chip, true))
 			goto unlock;
 		if (wp502x_identify(chip, limit))
 			goto fallback;
@@ -432,14 +439,10 @@ static int wp502x_find_supplies(struct wp502x *chip)
 			     DL_FLAG_AUTOREMOVE_CONSUMER))
 		return -EINVAL;
 
-	chip->pd_disallowed = find_votable("PD_DISALLOWED_INDIRECT");
-	chip->hvdcp_disabled = find_votable("HVDCP_DISABLE_INDIRECT");
-	chip->apsd_disabled = find_votable("APSD_DISABLE");
 	chip->usb_icl = find_votable("USB_ICL");
 	chip->parallel_disabled = find_votable("PL_DISABLE");
 	chip->float_voltage = find_votable("FV");
-	if (!chip->pd_disallowed || !chip->hvdcp_disabled || !chip->apsd_disabled ||
-	    !chip->usb_icl || !chip->parallel_disabled || !chip->float_voltage)
+	if (!chip->usb_icl || !chip->parallel_disabled || !chip->float_voltage)
 		return -EPROBE_DEFER;
 
 	return 0;

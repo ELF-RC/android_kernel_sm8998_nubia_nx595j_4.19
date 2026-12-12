@@ -67,6 +67,10 @@ enum print_reason {
 #define FG_ESR_VOTER			"FG_ESR_VOTER"
 #define FCC_STEPPER_VOTER		"FCC_STEPPER_VOTER"
 #define PD_NOT_SUPPORTED_VOTER		"PD_NOT_SUPPORTED_VOTER"
+#define WP502X_VOTER			"WP502X_VOTER"
+#define WP502X_VBUS_UV			5000000
+#define WP502X_VBUS_MIN_UV		4200000
+#define WP502X_VBUS_MAX_UV		5500000
 
 #define VCONN_MAX_ATTEMPTS	3
 #define OTG_MAX_ATTEMPTS	3
@@ -250,6 +254,7 @@ struct smb_charger {
 	/* locks */
 	struct mutex		lock;
 	struct mutex		write_lock;
+	struct mutex		vbus_lock;
 	struct mutex		ps_change_lock;
 	struct mutex		otg_oc_lock;
 	struct mutex		vconn_oc_lock;
@@ -314,6 +319,8 @@ struct smb_charger {
 	/* cached status */
 	int			voltage_min_uv;
 	int			voltage_max_uv;
+	u8			wp502x_saved_allowance;
+	bool			wp502x_holds_5v;
 	int			pd_active;
 	bool			system_suspend_supported;
 	int			boost_threshold_ua;
@@ -520,7 +527,8 @@ int smblib_set_prop_typec_power_role(struct smb_charger *chg,
 int smblib_set_prop_typec_select_rp(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_set_prop_pd_active(struct smb_charger *chg,
-				const union power_supply_propval *val);
+			      const union power_supply_propval *val);
+int smblib_wp502x_hold_5v(struct smb_charger *chg, bool hold);
 int smblib_set_prop_pd_in_hard_reset(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_get_prop_slave_current_now(struct smb_charger *chg,
@@ -554,5 +562,6 @@ int smblib_toggle_stat(struct smb_charger *chg, int reset);
 int smblib_force_ufp(struct smb_charger *chg);
 
 int smblib_init(struct smb_charger *chg);
+void smblib_cancel_work(struct smb_charger *chg);
 int smblib_deinit(struct smb_charger *chg);
 #endif /* __SMB2_CHARGER_H */

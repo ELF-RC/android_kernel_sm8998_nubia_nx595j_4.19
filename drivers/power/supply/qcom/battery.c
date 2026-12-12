@@ -2002,8 +2002,10 @@ int qcom_batt_init(struct charger_param *chg_param)
 	chip->restricted_current = DEFAULT_RESTRICTED_CURRENT_UA;
 
 	chip->pl_ws = wakeup_source_register(NULL, "qcom-battery");
-	if (!chip->pl_ws)
+	if (!chip->pl_ws) {
+		rc = -ENOMEM;
 		goto cleanup;
+	}
 
 	INIT_DELAYED_WORK(&chip->status_change_work, status_change_work);
 	INIT_WORK(&chip->pl_taper_work, pl_taper_work);
@@ -2109,6 +2111,7 @@ int qcom_batt_init(struct charger_param *chg_param)
 
 unreg_notifier:
 	power_supply_unreg_notifier(&chip->nb);
+	cancel_delayed_work_sync(&chip->status_change_work);
 destroy_votable:
 	destroy_votable(chip->pl_enable_votable_indirect);
 	destroy_votable(chip->pl_awake_votable);
@@ -2120,6 +2123,7 @@ destroy_votable:
 release_wakeup_source:
 	wakeup_source_unregister(chip->pl_ws);
 cleanup:
+	debugfs_remove_recursive(chip->dfs_root);
 	kfree(chip);
 	return rc;
 }
@@ -2131,18 +2135,21 @@ void qcom_batt_deinit(void)
 	if (chip == NULL)
 		return;
 
+	class_unregister(&chip->qcom_batt_class);
+	debugfs_remove_recursive(chip->dfs_root);
+	power_supply_unreg_notifier(&chip->nb);
 	cancel_delayed_work_sync(&chip->status_change_work);
 	cancel_work_sync(&chip->pl_taper_work);
 	cancel_work_sync(&chip->pl_disable_forever_work);
 	cancel_delayed_work_sync(&chip->fcc_stepper_work);
 
-	power_supply_unreg_notifier(&chip->nb);
 	destroy_votable(chip->pl_enable_votable_indirect);
 	destroy_votable(chip->pl_awake_votable);
 	destroy_votable(chip->pl_disable_votable);
 	destroy_votable(chip->fv_votable);
 	destroy_votable(chip->fcc_votable);
 	destroy_votable(chip->fcc_main_votable);
+	destroy_votable(chip->usb_icl_votable);
 	wakeup_source_unregister(chip->pl_ws);
 	the_chip = NULL;
 	kfree(chip);

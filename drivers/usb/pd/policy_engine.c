@@ -412,6 +412,7 @@ struct usbpd {
 
 	u32			sink_caps[7];
 	int			num_sink_caps;
+	u32			max_sink_uv;
 
 	struct power_supply	*usb_psy;
 	struct power_supply	*bat_psy;
@@ -859,6 +860,11 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 	u32 pdo = pd->received_pdos[pdo_pos - 1];
 
 	type = PD_SRC_PDO_TYPE(pdo);
+	if (type == PD_SRC_PDO_TYPE_FIXED)
+		uv = PD_SRC_PDO_FIXED_VOLTAGE(pdo) * 50000;
+	if (pd->max_sink_uv && (uv <= 0 || uv > pd->max_sink_uv))
+		return -ERANGE;
+
 	if (type == PD_SRC_PDO_TYPE_FIXED) {
 		curr = max_current = PD_SRC_PDO_FIXED_MAX_CURR(pdo) * 10;
 
@@ -871,8 +877,7 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 			max_current = PD_MIN_SINK_CURRENT;
 		}
 
-		pd->requested_voltage =
-			PD_SRC_PDO_FIXED_VOLTAGE(pdo) * 50 * 1000;
+		pd->requested_voltage = uv;
 		pd->rdo = PD_RDO_FIXED(pdo_pos, 0, mismatch, 1, 1, curr / 10,
 				max_current / 10);
 	} else if (type == PD_SRC_PDO_TYPE_AUGMENTED) {
@@ -901,7 +906,7 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 
 static int pd_eval_src_caps(struct usbpd *pd)
 {
-	int i;
+	int i, ret;
 	union power_supply_propval val;
 	bool pps_found = false;
 	u32 first_pdo = pd->received_pdos[0];
@@ -934,17 +939,17 @@ static int pd_eval_src_caps(struct usbpd *pd)
 	val.intval = pps_found ?
 			POWER_SUPPLY_PD_PPS_ACTIVE :
 			POWER_SUPPLY_PD_ACTIVE;
-	power_supply_set_property(pd->usb_psy,
+	ret = power_supply_set_property(pd->usb_psy,
 			POWER_SUPPLY_PROP_PD_ACTIVE, &val);
+	if (ret == -EBUSY)
+		return ret;
 
 	/* First time connecting to a PD source and it supports USB data */
 	if (pd->peer_usb_comm && pd->current_dr == DR_UFP && !pd->pd_connected)
 		start_usb_peripheral(pd);
 
 	/* Select the first PDO (vSafe5V) immediately. */
-	pd_select_pdo(pd, 1, 0, 0);
-
-	return 0;
+	return pd_select_pdo(pd, 1, 0, 0);
 }
 
 static void pd_send_hard_reset(struct usbpd *pd)
@@ -2770,15 +2775,19 @@ static void enter_state_snk_evaluate_capability(struct usbpd *pd)
 {
 	int ret;
 
-	pd->hard_reset_count = 0;
-
 	/* evaluate PDOs and select one */
 	ret = pd_eval_src_caps(pd);
+	if (ret == -EBUSY) {
+		usbpd_dbg(&pd->dev, "Charger owns VBUS, skipping PD request\n");
+		usbpd_set_state(pd, PE_SNK_WAIT_FOR_CAPABILITIES);
+		return;
+	}
 	if (ret < 0) {
 		usbpd_err(&pd->dev, "Invalid src_caps received. Skipping request\n");
 		return;
 	}
 
+	pd->hard_reset_count = 0;
 	pd->pd_connected = true; /* we know peer is PD capable */
 	usbpd_set_state(pd, PE_SNK_SELECT_CAPABILITY);
 }
@@ -4928,6 +4937,9 @@ struct usbpd *usbpd_create(struct device *parent)
 
 	if (device_property_read_bool(parent, "qcom,no-usb3-dp-concurrency"))
 		pd->no_usb3dp_concurrency = true;
+
+	device_property_read_u32(parent, "qcom,max-sink-voltage-uv",
+				 &pd->max_sink_uv);
 
 	pd->num_sink_caps = device_property_read_u32_array(parent,
 			"qcom,default-sink-caps", NULL, 0);

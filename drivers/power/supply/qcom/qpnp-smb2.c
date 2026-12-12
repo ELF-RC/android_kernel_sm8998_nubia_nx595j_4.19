@@ -421,6 +421,24 @@ static int smb2_get_limit_vote(struct votable *votable, const char *client,
  * USB PSY REGISTRATION *
  ************************/
 
+static int smb2_register_supply(struct smb_charger *chg,
+				const struct power_supply_desc *desc,
+				void *data, struct power_supply **supply)
+{
+	struct power_supply_config config = {
+		.drv_data = data,
+		.of_node = chg->dev->of_node,
+	};
+	struct power_supply *psy;
+
+	psy = power_supply_register(chg->dev, desc, &config);
+	if (IS_ERR(psy))
+		return PTR_ERR(psy);
+
+	*supply = psy;
+	return 0;
+}
+
 static enum power_supply_property smb2_usb_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
@@ -690,6 +708,14 @@ static int smb2_usb_set_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_PD_ACTIVE:
 		rc = smblib_set_prop_pd_active(chg, val);
+		if (val->intval && of_property_read_bool(chg->dev->of_node,
+							"nubia,direct-charger")) {
+			/* Do not negotiate a PD contract without ownership of VBUS. */
+			if (rc == -EBUSY && !smb2_stop_direct_charger(chg))
+				rc = smblib_set_prop_pd_active(chg, val);
+			if (rc)
+				rc = -EBUSY;
+		}
 		break;
 	case POWER_SUPPLY_PROP_PD_IN_HARD_RESET:
 		rc = smblib_set_prop_pd_in_hard_reset(chg, val);
@@ -720,6 +746,13 @@ static int smb2_usb_set_prop(struct power_supply *psy,
 		if (!chg->pd_active && val->intval)
 			smblib_rerun_apsd(chg);
 		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX_LIMIT:
+		if (!of_property_read_bool(chg->dev->of_node,
+					    "nubia,direct-charger") ||
+		    (val->intval && val->intval != WP502X_VBUS_UV))
+			return -EINVAL;
+		rc = smblib_wp502x_hold_5v(chg, val->intval != 0);
+		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
 		rc = -EINVAL;
@@ -746,7 +779,6 @@ static int smb2_usb_prop_is_writeable(struct power_supply *psy,
 
 static int smb2_init_usb_psy(struct smb2 *chip)
 {
-	struct power_supply_config usb_cfg = {};
 	struct smb_charger *chg = &chip->chg;
 
 	chg->usb_psy_desc.name			= "usb";
@@ -757,17 +789,7 @@ static int smb2_init_usb_psy(struct smb2 *chip)
 	chg->usb_psy_desc.set_property		= smb2_usb_set_prop;
 	chg->usb_psy_desc.property_is_writeable	= smb2_usb_prop_is_writeable;
 
-	usb_cfg.drv_data = chip;
-	usb_cfg.of_node = chg->dev->of_node;
-	chg->usb_psy = power_supply_register(chg->dev,
-						  &chg->usb_psy_desc,
-						  &usb_cfg);
-	if (IS_ERR(chg->usb_psy)) {
-		pr_err("Couldn't register USB power supply\n");
-		return PTR_ERR(chg->usb_psy);
-	}
-
-	return 0;
+	return smb2_register_supply(chg, &chg->usb_psy_desc, chip, &chg->usb_psy);
 }
 
 /********************************
@@ -852,20 +874,10 @@ static const struct power_supply_desc usb_port_psy_desc = {
 
 static int smb2_init_usb_port_psy(struct smb2 *chip)
 {
-	struct power_supply_config usb_port_cfg = {};
 	struct smb_charger *chg = &chip->chg;
 
-	usb_port_cfg.drv_data = chip;
-	usb_port_cfg.of_node = chg->dev->of_node;
-	chg->usb_port_psy = power_supply_register(chg->dev,
-						  &usb_port_psy_desc,
-						  &usb_port_cfg);
-	if (IS_ERR(chg->usb_port_psy)) {
-		pr_err("Couldn't register USB pc_port power supply\n");
-		return PTR_ERR(chg->usb_port_psy);
-	}
-
-	return 0;
+	return smb2_register_supply(chg, &usb_port_psy_desc, chip,
+				    &chg->usb_port_psy);
 }
 
 /*****************************
@@ -992,20 +1004,10 @@ static const struct power_supply_desc usb_main_psy_desc = {
 
 static int smb2_init_usb_main_psy(struct smb2 *chip)
 {
-	struct power_supply_config usb_main_cfg = {};
 	struct smb_charger *chg = &chip->chg;
 
-	usb_main_cfg.drv_data = chip;
-	usb_main_cfg.of_node = chg->dev->of_node;
-	chg->usb_main_psy = power_supply_register(chg->dev,
-						  &usb_main_psy_desc,
-						  &usb_main_cfg);
-	if (IS_ERR(chg->usb_main_psy)) {
-		pr_err("Couldn't register USB main power supply\n");
-		return PTR_ERR(chg->usb_main_psy);
-	}
-
-	return 0;
+	return smb2_register_supply(chg, &usb_main_psy_desc, chip,
+				    &chg->usb_main_psy);
 }
 
 /*************************
@@ -1106,20 +1108,9 @@ static const struct power_supply_desc dc_psy_desc = {
 
 static int smb2_init_dc_psy(struct smb2 *chip)
 {
-	struct power_supply_config dc_cfg = {};
 	struct smb_charger *chg = &chip->chg;
 
-	dc_cfg.drv_data = chip;
-	dc_cfg.of_node = chg->dev->of_node;
-	chg->dc_psy = power_supply_register(chg->dev,
-						  &dc_psy_desc,
-						  &dc_cfg);
-	if (IS_ERR(chg->dc_psy)) {
-		pr_err("Couldn't register USB power supply\n");
-		return PTR_ERR(chg->dc_psy);
-	}
-
-	return 0;
+	return smb2_register_supply(chg, &dc_psy_desc, chip, &chg->dc_psy);
 }
 
 /*************************
@@ -1510,21 +1501,9 @@ static DEVICE_ATTR_RW(protect);
 
 static int smb2_init_batt_psy(struct smb2 *chip)
 {
-	struct power_supply_config batt_cfg = {};
 	struct smb_charger *chg = &chip->chg;
-	int rc = 0;
 
-	batt_cfg.drv_data = chg;
-	batt_cfg.of_node = chg->dev->of_node;
-	chg->batt_psy = power_supply_register(chg->dev,
-						   &batt_psy_desc,
-						   &batt_cfg);
-	if (IS_ERR(chg->batt_psy)) {
-		pr_err("Couldn't register battery power supply\n");
-		return PTR_ERR(chg->batt_psy);
-	}
-
-	return rc;
+	return smb2_register_supply(chg, &batt_psy_desc, chg, &chg->batt_psy);
 }
 
 /******************************
@@ -2279,7 +2258,7 @@ static int smb2_determine_initial_status(struct smb2 *chip)
  * INTERRUPT REGISTRATION *
  **************************/
 
-static struct smb_irq_info smb2_irqs[] = {
+static const struct smb_irq_info smb2_irqs[] = {
 /* CHARGER IRQs */
 	[CHG_ERROR_IRQ] = {
 		.name		= "chg-error",
@@ -2482,7 +2461,7 @@ static int smb2_request_interrupt(struct smb2 *chip,
 		return irq_index;
 	}
 
-	if (!smb2_irqs[irq_index].handler)
+	if (!chg->irq_info[irq_index].handler)
 		return 0;
 
 	irq_data = devm_kzalloc(chg->dev, sizeof(*irq_data), GFP_KERNEL);
@@ -2491,20 +2470,20 @@ static int smb2_request_interrupt(struct smb2 *chip,
 
 	irq_data->parent_data = chip;
 	irq_data->name = irq_name;
-	irq_data->storm_data = smb2_irqs[irq_index].storm_data;
+	irq_data->storm_data = chg->irq_info[irq_index].storm_data;
 	mutex_init(&irq_data->storm_data.storm_lock);
 
 	rc = devm_request_threaded_irq(chg->dev, irq, NULL,
-					smb2_irqs[irq_index].handler,
+					chg->irq_info[irq_index].handler,
 					IRQF_ONESHOT, irq_name, irq_data);
 	if (rc < 0) {
 		pr_err("Couldn't request irq %d\n", irq);
 		return rc;
 	}
 
-	smb2_irqs[irq_index].irq = irq;
-	smb2_irqs[irq_index].irq_data = irq_data;
-	if (smb2_irqs[irq_index].wake)
+	chg->irq_info[irq_index].irq = irq;
+	chg->irq_info[irq_index].irq_data = irq_data;
+	if (chg->irq_info[irq_index].wake)
 		enable_irq_wake(irq);
 
 	return rc;
@@ -2523,8 +2502,10 @@ static int smb2_request_interrupts(struct smb2 *chip)
 		of_property_for_each_string(child, "interrupt-names",
 					    prop, name) {
 			rc = smb2_request_interrupt(chip, child, name);
-			if (rc < 0)
+			if (rc < 0) {
+				of_node_put(child);
 				return rc;
+			}
 		}
 	}
 	if (chg->irq_info[USBIN_ICL_CHANGE_IRQ].irq)
@@ -2538,10 +2519,15 @@ static void smb2_free_interrupts(struct smb_charger *chg)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(smb2_irqs); i++) {
-		if (smb2_irqs[i].irq > 0) {
-			if (smb2_irqs[i].wake)
-				disable_irq_wake(smb2_irqs[i].irq);
-		}
+		struct smb_irq_info *info = &chg->irq_info[i];
+
+		if (info->irq <= 0)
+			continue;
+		if (info->wake)
+			disable_irq_wake(info->irq);
+		devm_free_irq(chg->dev, info->irq, info->irq_data);
+		info->irq = 0;
+		info->irq_data = NULL;
 	}
 }
 
@@ -2550,8 +2536,8 @@ static void smb2_disable_interrupts(struct smb_charger *chg)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(smb2_irqs); i++) {
-		if (smb2_irqs[i].irq > 0)
-			disable_irq(smb2_irqs[i].irq);
+		if (chg->irq_info[i].irq > 0)
+			disable_irq(chg->irq_info[i].irq);
 	}
 }
 
@@ -2629,6 +2615,20 @@ static void smb2_create_debugfs(struct smb2 *chip)
 
 #endif
 
+static void smb2_unregister_supplies(struct smb_charger *chg)
+{
+	if (!IS_ERR_OR_NULL(chg->batt_psy))
+		power_supply_unregister(chg->batt_psy);
+	if (!IS_ERR_OR_NULL(chg->usb_main_psy))
+		power_supply_unregister(chg->usb_main_psy);
+	if (!IS_ERR_OR_NULL(chg->usb_psy))
+		power_supply_unregister(chg->usb_psy);
+	if (!IS_ERR_OR_NULL(chg->usb_port_psy))
+		power_supply_unregister(chg->usb_port_psy);
+	if (!IS_ERR_OR_NULL(chg->dc_psy))
+		power_supply_unregister(chg->dc_psy);
+}
+
 static int smb2_probe(struct platform_device *pdev)
 {
 	struct smb2 *chip;
@@ -2648,7 +2648,10 @@ static int smb2_probe(struct platform_device *pdev)
 	chg->try_sink_enabled = &__try_sink_enabled;
 	chg->weak_chg_icl_ua = &__weak_chg_icl_ua;
 	chg->mode = PARALLEL_MASTER;
-	chg->irq_info = smb2_irqs;
+	chg->irq_info = devm_kmemdup(chg->dev, smb2_irqs, sizeof(smb2_irqs),
+				    GFP_KERNEL);
+	if (!chg->irq_info)
+		return -ENOMEM;
 	chg->die_health = -EINVAL;
 	chg->name = "PMI";
 	chg->audio_headset_drp_wait_ms = &__audio_headset_drp_wait_ms;
@@ -2669,7 +2672,7 @@ static int smb2_probe(struct platform_device *pdev)
 	rc = smb2_parse_dt(chip);
 	if (rc < 0) {
 		pr_err("Couldn't parse device tree rc=%d\n", rc);
-		goto cleanup;
+		return rc;
 	}
 
 	chip->has_protect = of_property_read_bool(chg->dev->of_node,
@@ -2694,7 +2697,7 @@ static int smb2_probe(struct platform_device *pdev)
 	rc = smblib_init(chg);
 	if (rc < 0) {
 		pr_err("Smblib_init failed rc=%d\n", rc);
-		goto cleanup;
+		return rc;
 	}
 
 	/* set driver data before resources request it */
@@ -2803,7 +2806,7 @@ static int smb2_probe(struct platform_device *pdev)
 	rc = smblib_get_prop_batt_present(chg, &val);
 	if (rc < 0) {
 		pr_err("Couldn't get batt present rc=%d\n", rc);
-		goto cleanup;
+		goto remove_groups;
 	}
 	batt_present = val.intval;
 
@@ -2817,16 +2820,14 @@ static int smb2_probe(struct platform_device *pdev)
 	rc = smblib_get_prop_batt_charge_type(chg, &val);
 	if (rc < 0) {
 		pr_err("Couldn't get batt charge type rc=%d\n", rc);
-		goto cleanup;
+		goto remove_groups;
 	}
 	batt_charge_type = val.intval;
 
 	if (chip->has_protect) {
 		rc = device_create_file(&chg->batt_psy->dev, &dev_attr_protect);
-		if (rc) {
-			sysfs_remove_groups(&chg->dev->kobj, smb2_groups);
-			goto cleanup;
-		}
+		if (rc)
+			goto remove_groups;
 	}
 
 	device_init_wakeup(chg->dev, true);
@@ -2836,23 +2837,13 @@ static int smb2_probe(struct platform_device *pdev)
 		batt_present, batt_health, batt_charge_type);
 	return rc;
 
+remove_groups:
+	sysfs_remove_groups(&chg->dev->kobj, smb2_groups);
 cleanup:
 	smb2_free_interrupts(chg);
-	if (chg->batt_psy)
-		power_supply_unregister(chg->batt_psy);
-	if (chg->usb_main_psy)
-		power_supply_unregister(chg->usb_main_psy);
-	if (chg->usb_psy)
-		power_supply_unregister(chg->usb_psy);
-	if (chg->usb_port_psy)
-		power_supply_unregister(chg->usb_port_psy);
-	if (chg->dc_psy)
-		power_supply_unregister(chg->dc_psy);
-	if (chg->vconn_vreg && chg->vconn_vreg->rdev)
-		devm_regulator_unregister(chg->dev, chg->vconn_vreg->rdev);
-	if (chg->vbus_vreg && chg->vbus_vreg->rdev)
-		devm_regulator_unregister(chg->dev, chg->vbus_vreg->rdev);
-
+	debugfs_remove_recursive(chip->dfs_root);
+	smblib_cancel_work(chg);
+	smb2_unregister_supplies(chg);
 	smblib_deinit(chg);
 
 	platform_set_drvdata(pdev, NULL);
@@ -2894,8 +2885,9 @@ static void smb2_shutdown(struct platform_device *pdev)
 	smblib_write(chg, CMD_HVDCP_2_REG, FORCE_5V_BIT);
 
 	/* force enable APSD */
-	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,
-				 AUTO_SRC_DETECT_BIT, AUTO_SRC_DETECT_BIT);
+	if (!READ_ONCE(chg->wp502x_holds_5v))
+		smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,
+				    AUTO_SRC_DETECT_BIT, AUTO_SRC_DETECT_BIT);
 }
 
 static const struct of_device_id match_table[] = {
