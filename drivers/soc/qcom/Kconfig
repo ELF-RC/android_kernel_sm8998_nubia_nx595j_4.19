@@ -1000,16 +1000,6 @@ config NUBIA_NX595J_WIFI
 	  Also load the built-in WLAN driver before the NX595J vendor HAL
 	  starts. The HAL expects the driver to register wlan0 on its own.
 
-config NUBIA_NX595J_BOOTLOG
-	bool "Nubia NX595J persistent boot log"
-	depends on ARCH_QCOM && OF && PRINTK && BLOCK && EFI_PARTITION
-	select CRC32
-	help
-	  With nx595j_bootlog=1 on the kernel command line, save kernel
-	  messages directly to a dedicated raw nx595j-bootlog GPT
-	  partition on the internal UFS, before Android init starts.
-	  Use scripts/nx595j-bootlog.py to read a copy of the partition.
-
 config QPNP_HAPTIC
 	tristate "Haptic support for QPNP PMIC"
 	depends on ARCH_QCOM
