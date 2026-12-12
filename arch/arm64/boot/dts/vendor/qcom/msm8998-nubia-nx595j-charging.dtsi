@@ -15,6 +15,7 @@
 	qcom,fv-max-uv = <4400000>;
 	qcom,usb-icl-ua = <2000000>;
 	nubia,direct-charger = <&nx595j_wp502x>;
+	nubia,charge-protect-storage = <&ufs1>;
 };
 
 /*

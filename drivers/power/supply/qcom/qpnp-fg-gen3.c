@@ -15,6 +15,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/qpnp/qpnp-revid.h>
 #include <linux/qpnp/qpnp-misc.h>
+#include "battery.h"
 #include "fg-core.h"
 #include "fg-reg.h"
 
@@ -1812,8 +1813,10 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 								recharge_soc);
 				fg->recharge_soc_adjusted = true;
 			} else {
-				/* adjusted already, do nothing */
-				if (fg->health != POWER_SUPPLY_HEALTH_GOOD)
+				/* Protected charging can terminate below 99%. */
+				if (fg->health != POWER_SUPPLY_HEALTH_GOOD ||
+				    get_client_vote(find_votable("FV"),
+						    BATTERY_PROTECT_VOTER) > 0)
 					return 0;
 
 				/*

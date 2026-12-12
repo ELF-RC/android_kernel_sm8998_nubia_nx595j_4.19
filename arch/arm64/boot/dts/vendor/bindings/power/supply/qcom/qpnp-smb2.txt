@@ -144,6 +144,13 @@ Charger specific properties:
 		be based off battery voltage. For both SOC and battery voltage,
 		charger receives the signal from FG to resume charging.
 
+- nubia,charge-protect-storage
+  Usage:      optional, NX595J only
+  Value type: <phandle>
+  Definition: Internal UFS controller holding the 1 MiB misc partition.
+		The board reserves bytes 0x3000 through 0x3fff in the Android
+		vendor area of misc for the battery protection setting.
+
 - qcom,suspend-input-on-debug-batt
   Usage:      optional
   Value type: <empty>

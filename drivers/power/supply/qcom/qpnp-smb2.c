@@ -2,10 +2,13 @@
 /* Copyright (c) 2016-2017,2019-2020, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/bio.h>
+#include <linux/blkdev.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/module.h>
+#include <linux/mount.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/power_supply.h>
@@ -16,12 +19,18 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 #include <linux/regulator/machine.h>
+#include <linux/sizes.h>
 #include "smb-reg.h"
 #include "smb-lib.h"
 #include "storm-watch.h"
 #include <linux/pmic-voter.h>
 
 #define SMB2_DEFAULT_WPWR_UW	8000000
+
+#define NX595J_PROTECT_FV_UV	4199000
+/* Allow 10% headroom on 12 V: 13.2 V * 1.35 A = 17.82 W. */
+#define NX595J_PROTECT_USB_UA	1350000
+#define NX595J_PROTECT_OFFSET	(SZ_8K + SZ_4K)
 
 static struct smb_params v1_params = {
 	.fcc			= {
@@ -169,8 +178,117 @@ struct smb2 {
 	struct smb_charger	chg;
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
+	struct mutex		protect_lock;
+	bool			has_protect;
+	bool			protected;
 	bool			bad_part;
 };
+
+#ifdef CONFIG_BLOCK
+static int smb2_protect_misc_io(struct block_device *bdev, struct page *page,
+				unsigned int opf)
+{
+	struct bio *bio;
+	int rc;
+
+	bio = bio_alloc(GFP_KERNEL, 1);
+	if (!bio)
+		return -ENOMEM;
+
+	bio_set_dev(bio, bdev);
+	bio->bi_iter.bi_sector = NX595J_PROTECT_OFFSET >> SECTOR_SHIFT;
+	bio->bi_opf = opf;
+	if (bio_add_page(bio, page, SZ_4K, 0) == SZ_4K)
+		rc = submit_bio_wait(bio);
+	else
+		rc = -EIO;
+	bio_put(bio);
+
+	return rc;
+}
+
+static int smb2_protect_misc(struct smb2 *chip, bool write, bool *enabled)
+{
+	static const char magic[] = "NX595J charge protect v1";
+	struct device_node *ufs;
+	struct block_device *bdev;
+	struct device *dev;
+	struct page *page;
+	fmode_t mode = FMODE_READ | (write ? FMODE_WRITE : 0);
+	dev_t part;
+	u8 *data, state;
+	int rc;
+
+	part = name_to_dev_t("PARTLABEL=misc");
+	if (!part)
+		return write ? -ENODEV : -EPROBE_DEFER;
+
+	ufs = of_parse_phandle(chip->chg.dev->of_node,
+			      "nubia,charge-protect-storage", 0);
+	if (!ufs)
+		return -EINVAL;
+
+	bdev = blkdev_get_by_dev(part, mode, NULL);
+	if (IS_ERR(bdev)) {
+		of_node_put(ufs);
+		return PTR_ERR(bdev);
+	}
+
+	/* Only accept the internal UFS misc partition on this board. */
+	dev = disk_to_dev(bdev->bd_disk);
+	while (dev && dev->of_node != ufs)
+		dev = dev->parent;
+	of_node_put(ufs);
+	rc = -EINVAL;
+	if (!dev || i_size_read(bdev->bd_inode) != SZ_1M ||
+	    bdev_logical_block_size(bdev) > SZ_4K)
+		goto put_bdev;
+
+	if (write && bdev_read_only(bdev)) {
+		rc = -EROFS;
+		goto put_bdev;
+	}
+
+	rc = -ENOMEM;
+	page = alloc_page(GFP_KERNEL);
+	if (!page)
+		goto put_bdev;
+
+	rc = smb2_protect_misc_io(bdev, page, REQ_OP_READ);
+	if (rc)
+		goto free_page;
+	data = page_address(page);
+	state = data[sizeof(magic)];
+	/* Do not overwrite any data other than an existing protection record. */
+	if (memchr_inv(data, 0, SZ_4K) &&
+	    (memcmp(data, magic, sizeof(magic)) || state > 1 ||
+	     memchr_inv(data + sizeof(magic) + 1, 0,
+			SZ_4K - sizeof(magic) - 1))) {
+		rc = -EEXIST;
+		goto free_page;
+	}
+
+	if (!write) {
+		*enabled = state;
+	} else if (state != *enabled) {
+		memcpy(data, magic, sizeof(magic));
+		data[sizeof(magic)] = *enabled;
+		rc = smb2_protect_misc_io(bdev, page,
+					 REQ_OP_WRITE | REQ_PREFLUSH | REQ_FUA);
+	}
+
+free_page:
+	__free_page(page);
+put_bdev:
+	blkdev_put(bdev, mode);
+	return rc;
+}
+#else
+static int smb2_protect_misc(struct smb2 *chip, bool write, bool *enabled)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 static int __debug_mask;
 
@@ -461,6 +579,48 @@ static bool smb2_direct_charger_online(struct smb_charger *chg)
 					    &value) && value.intval;
 	power_supply_put(direct);
 	return online;
+}
+
+static int smb2_stop_direct_charger(struct smb_charger *chg)
+{
+	const union power_supply_propval suspend = { .intval = 1 };
+	struct power_supply *direct;
+	int rc;
+
+	direct = power_supply_get_by_phandle(chg->dev->of_node,
+					    "nubia,direct-charger");
+	if (IS_ERR_OR_NULL(direct))
+		return 0;
+
+	rc = power_supply_set_property(direct, POWER_SUPPLY_PROP_INPUT_SUSPEND,
+				       &suspend);
+	power_supply_put(direct);
+	return rc;
+}
+
+static int smb2_protect_limits(struct smb_charger *chg, bool enabled)
+{
+	const struct smb_chg_param *fv = &chg->param.fv;
+	int rc, ret, fv_uv;
+
+	fv_uv = fv->min_u + rounddown(NX595J_PROTECT_FV_UV - fv->min_u,
+				      fv->step_u);
+	rc = vote(chg->pl_disable_votable, BATTERY_PROTECT_VOTER, enabled, 0);
+	ret = vote(chg->fv_votable, BATTERY_PROTECT_VOTER, enabled, fv_uv);
+	rc = rc ?: ret;
+	ret = vote(chg->dc_suspend_votable, BATTERY_PROTECT_VOTER, enabled, 0);
+	rc = rc ?: ret;
+	ret = vote(chg->usb_icl_votable, BATTERY_PROTECT_VOTER, enabled,
+		   NX595J_PROTECT_USB_UA);
+	rc = rc ?: ret;
+	if (rc || !enabled)
+		return rc;
+
+	/*
+	 * The FV vote prevents new handoffs. Also stop a handoff already in
+	 * progress or direct charging that was active before the vote.
+	 */
+	return smb2_stop_direct_charger(chg);
 }
 
 static int smb2_usb_get_prop(struct power_supply *psy,
@@ -1385,6 +1545,51 @@ static const struct power_supply_desc batt_psy_desc = {
 	.property_is_writeable = smb2_batt_prop_is_writeable,
 };
 
+static ssize_t protect_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	struct smb2 *chip = container_of(chg, struct smb2, chg);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->protected));
+}
+
+static ssize_t protect_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	struct smb2 *chip = container_of(chg, struct smb2, chg);
+	bool enabled;
+	int rc = 0;
+
+	if (sysfs_streq(buf, "1"))
+		enabled = true;
+	else if (sysfs_streq(buf, "0"))
+		enabled = false;
+	else
+		return -EINVAL;
+
+	mutex_lock(&chip->protect_lock);
+	if (enabled != chip->protected) {
+		rc = smb2_protect_limits(chg, enabled);
+		if (!rc)
+			rc = smb2_protect_misc(chip, true, &enabled);
+		if (!rc)
+			WRITE_ONCE(chip->protected, enabled);
+		else if (smb2_protect_limits(chg, chip->protected))
+			dev_err(chg->dev, "Failed to restore charge protection\n");
+
+		power_supply_changed(chg->batt_psy);
+		power_supply_changed(chg->usb_psy);
+	}
+	mutex_unlock(&chip->protect_lock);
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(protect);
+
 static int smb2_init_batt_psy(struct smb2 *chip)
 {
 	struct power_supply_config batt_cfg = {};
@@ -1751,6 +1956,21 @@ static int smb2_init_hw(struct smb2 *chip)
 		BATT_PROFILE_VOTER, true, chg->batt_profile_fcc_ua);
 	vote(chg->fv_votable,
 		BATT_PROFILE_VOTER, true, chg->batt_profile_fv_uv);
+	if (chip->protected) {
+		rc = smb2_protect_limits(chg, true);
+		if (rc)
+			return rc;
+
+		/* The main power supply is not registered for callbacks yet. */
+		rc = smblib_set_charge_param(chg, &chg->param.fv,
+					     get_effective_result(chg->fv_votable));
+		if (rc)
+			return rc;
+		/* Stay at USB default current until APSD sets the input type. */
+		rc = smblib_set_icl_current(chg, chip->dt.no_battery ? 0 : MICRO_P1A);
+		if (rc)
+			return rc;
+	}
 	vote(chg->dc_icl_votable,
 		DEFAULT_VOTER, true, chip->dt.dc_icl_ua);
 	vote(chg->hvdcp_disable_votable_indirect, DEFAULT_VOTER,
@@ -2534,6 +2754,20 @@ static int smb2_probe(struct platform_device *pdev)
 		goto cleanup;
 	}
 
+	chip->has_protect = of_property_read_bool(chg->dev->of_node,
+						 "nubia,charge-protect-storage");
+	if (chip->has_protect) {
+		mutex_init(&chip->protect_lock);
+		rc = smb2_protect_misc(chip, false, &chip->protected);
+		if (rc == -EPROBE_DEFER)
+			return rc;
+		if (rc) {
+			dev_warn(chg->dev, "Charge protection storage unavailable: %d\n",
+				 rc);
+			chip->has_protect = false;
+		}
+	}
+
 	rc = smblib_init(chg);
 	if (rc < 0) {
 		pr_err("Smblib_init failed rc=%d\n", rc);
@@ -2663,6 +2897,14 @@ static int smb2_probe(struct platform_device *pdev)
 		goto cleanup;
 	}
 	batt_charge_type = val.intval;
+
+	if (chip->has_protect) {
+		rc = device_create_file(&chg->batt_psy->dev, &dev_attr_protect);
+		if (rc) {
+			sysfs_remove_groups(&chg->dev->kobj, smb2_groups);
+			goto cleanup;
+		}
+	}
 
 	device_init_wakeup(chg->dev, true);
 

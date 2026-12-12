@@ -1,0 +1,17 @@
+What:		/sys/class/power_supply/battery/protect
+Date:		December 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		NX595J battery protection. Reads 0 (off) or 1 (on) and
+		accepts either value on write. The default is 0. Successful
+		changes are stored in the internal UFS misc partition and
+		restored at charger probe, independently of userdata.
+
+		When enabled, the float voltage is limited to 4199000 uV,
+		rounded down to 4192500 uV by the PMI8998. The USB input
+		current is capped at 1350000 uA (17.82 W at 13.2 V, allowing
+		for tolerance on the supported 12 V input). Existing lower
+		limits still apply. Protected charging uses only PMI8998's
+		USB path.
+
+		Writing 0 removes these limits and restores normal policy.

@@ -10,6 +10,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm_wakeup.h>
 #include <linux/pmic-voter.h>
@@ -53,6 +54,7 @@ struct wp502x {
 	struct votable *float_voltage;
 	struct notifier_block notifier;
 	struct delayed_work work;
+	struct mutex lock;
 	unsigned long deadline;
 	unsigned int mode;
 	int current_ua;
@@ -234,8 +236,9 @@ static void wp502x_monitor(struct work_struct *work)
 	int present, ready, limit, ret;
 	unsigned int state;
 
+	mutex_lock(&chip->lock);
 	if (!READ_ONCE(chip->running))
-		return;
+		goto unlock;
 
 	present = wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_PRESENT);
 	if (!present)
@@ -244,13 +247,13 @@ static void wp502x_monitor(struct work_struct *work)
 	    (present != 1 || chip->tried ||
 	     wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_REAL_TYPE) !=
 						POWER_SUPPLY_TYPE_USB_DCP))
-		return;
+		goto unlock;
 	limit = present == 1 ? wp502x_current_limit(chip) : 0;
 
 	switch (chip->mode) {
 	case WP502X_NORMAL:
 		if (!limit)
-			return;
+			goto unlock;
 		if (wp502x_identify(chip, limit))
 			goto fallback;
 		break;
@@ -300,11 +303,13 @@ schedule:
 	if (READ_ONCE(chip->running))
 		queue_delayed_work(system_wq, &chip->work,
 				   msecs_to_jiffies(WP502X_MONITOR_MS));
-	return;
+	goto unlock;
 
 fallback:
 	if (wp502x_return_to_pmi(chip, present == 1))
 		goto schedule;
+unlock:
+	mutex_unlock(&chip->lock);
 }
 
 static void wp502x_schedule(struct wp502x *chip)
@@ -355,6 +360,27 @@ static int wp502x_get_property(struct power_supply *psy,
 	return 0;
 }
 
+static int wp502x_set_property(struct power_supply *psy,
+			       enum power_supply_property property,
+			       const union power_supply_propval *value)
+{
+	struct wp502x *chip = power_supply_get_drvdata(psy);
+	int present, rc = 0;
+
+	if (property != POWER_SUPPLY_PROP_INPUT_SUSPEND || !value->intval)
+		return -EINVAL;
+
+	mutex_lock(&chip->lock);
+	if (READ_ONCE(chip->running) && chip->mode != WP502X_NORMAL) {
+		present = wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_PRESENT);
+		rc = wp502x_return_to_pmi(chip, present == 1);
+		if (!rc)
+			chip->tried = false;
+	}
+	mutex_unlock(&chip->lock);
+	return rc;
+}
+
 static enum power_supply_property wp502x_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
@@ -367,6 +393,7 @@ static const struct power_supply_desc wp502x_supply = {
 	.properties = wp502x_properties,
 	.num_properties = ARRAY_SIZE(wp502x_properties),
 	.get_property = wp502x_get_property,
+	.set_property = wp502x_set_property,
 };
 
 static void wp502x_put_supply(void *supply)
@@ -443,6 +470,7 @@ static int wp502x_probe(struct i2c_client *client)
 		return -ENOMEM;
 	chip->dev = dev;
 	chip->mode = WP502X_NORMAL;
+	mutex_init(&chip->lock);
 	INIT_DELAYED_WORK(&chip->work, wp502x_monitor);
 
 	ret = of_property_read_u32(dev->of_node, "constant-charge-current-max-microamp",
@@ -524,8 +552,10 @@ static void wp502x_shutdown(struct i2c_client *client)
 	disable_irq(chip->irq);
 	power_supply_unreg_notifier(&chip->notifier);
 	cancel_delayed_work_sync(&chip->work);
+	mutex_lock(&chip->lock);
 	if (chip->mode != WP502X_NORMAL)
 		wp502x_return_to_pmi(chip, false);
+	mutex_unlock(&chip->lock);
 	device_init_wakeup(chip->dev, false);
 }
 

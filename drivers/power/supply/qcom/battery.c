@@ -1329,11 +1329,13 @@ static int usb_icl_vote_callback(struct votable *votable, void *data,
 
 	/* set the effective ICL */
 	pval.intval = icl_ua;
-	power_supply_set_property(chip->main_psy,
+	rc = power_supply_set_property(chip->main_psy,
 			POWER_SUPPLY_PROP_CURRENT_MAX,
 			&pval);
 
 	vote(chip->pl_disable_votable, ICL_CHANGE_VOTER, false, 0);
+	if (rc < 0)
+		return rc;
 
 	/* Configure ILIM based on AICL result only if input mode is USBMID */
 	if (cp_get_parallel_mode(chip, PARALLEL_INPUT_MODE)

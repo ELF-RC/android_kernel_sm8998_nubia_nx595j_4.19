@@ -990,6 +990,8 @@ override_suspend_config:
 	/* enforce override */
 	rc = smblib_masked_write(chg, USBIN_ICL_OPTIONS_REG,
 		USBIN_MODE_CHG_BIT, override ? USBIN_MODE_CHG_BIT : 0);
+	if (rc < 0)
+		return rc;
 
 	rc = smblib_icl_override(chg, override);
 	if (rc < 0) {
