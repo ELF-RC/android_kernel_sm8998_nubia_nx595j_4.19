@@ -15,3 +15,18 @@ Description:
 		USB path.
 
 		Writing 0 removes these limits and restores normal policy.
+
+What:		/sys/class/power_supply/battery/charge_full
+Date:		December 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		On NX595J, the fuel gauge uses this writable full-charge
+		capacity in microampere-hours. The default is 3200000 (3200
+		mAh). Writes must be positive multiples of 1000 within the
+		gauge's signed 16-bit mAh range.
+
+		A successful write saves the capacity independently of
+		protect and userdata. The gauge restores the setting after
+		profile loading, and capacity learning does not replace it.
+		The battery profile's design capacity and charging limits
+		are independent of this value.

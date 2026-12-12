@@ -151,6 +151,10 @@ config QPNP_FG_GEN3
           the fuel gauge. The state of charge is reported through a BMS power
           supply property and also sends uevents when the capacity is updated.
 
+config NX595J_BATTERY_SETTINGS
+	def_tristate QPNP_SMB2 || QPNP_FG_GEN3
+	depends on EFI_PARTITION
+
 config QPNP_FG_GEN4
 	tristate "QPNP GEN4 fuel gauge driver"
 	depends on MFD_SPMI_PMIC

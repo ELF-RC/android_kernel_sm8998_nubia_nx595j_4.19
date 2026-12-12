@@ -151,6 +151,12 @@ Charger specific properties:
 		The board reserves bytes 0x3000 through 0x3fff in the Android
 		vendor area of misc for the battery protection setting.
 
+- nubia,charge-full-gauge
+  Usage:      optional, NX595J only
+  Value type: <phandle>
+  Definition: Fuel gauge with persistent writable full-charge capacity,
+		used for writes to the battery power supply's charge_full.
+
 - qcom,suspend-input-on-debug-batt
   Usage:      optional
   Value type: <empty>

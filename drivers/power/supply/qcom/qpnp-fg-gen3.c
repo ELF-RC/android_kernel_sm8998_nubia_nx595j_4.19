@@ -13,11 +13,13 @@
 #include <linux/of_batterydata.h>
 #include <linux/platform_device.h>
 #include <linux/iio/consumer.h>
+#include <linux/limits.h>
 #include <linux/qpnp/qpnp-revid.h>
 #include <linux/qpnp/qpnp-misc.h>
 #include "battery.h"
 #include "fg-core.h"
 #include "fg-reg.h"
+#include "nx595j-battery-settings.h"
 
 #define FG_GEN3_DEV_NAME	"qcom,fg-gen3"
 
@@ -231,6 +233,7 @@ struct fg_gen3_chip {
 	enum slope_limit_status	slope_limit_sts;
 	char			batt_profile[PROFILE_LEN];
 	int			design_cap_uah;
+	int			manual_full_mah;
 	int			esr_timer_charging_default[NUM_ESR_TIMERS];
 	int			ki_coeff_full_soc;
 	bool			ki_coeff_dischg_en;
@@ -996,16 +999,15 @@ static int fg_prime_cc_soc_sw(struct fg_dev *fg, unsigned int cc_soc_sw)
 	return rc;
 }
 
-static int fg_save_learned_cap_to_sram(struct fg_dev *fg)
+static int fg_save_batt_capacity(struct fg_dev *fg, s64 capacity_uah)
 {
-	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	int16_t cc_mah;
 	int rc;
 
-	if (fg->battery_missing || !chip->cl.learned_cc_uah)
+	if (fg->battery_missing || !capacity_uah)
 		return -EPERM;
 
-	cc_mah = div64_s64(chip->cl.learned_cc_uah, 1000);
+	cc_mah = div64_s64(capacity_uah, 1000);
 	/* Write to a backup register to use across reboot */
 	rc = fg_sram_write(fg, fg->sp[FG_SRAM_ACT_BATT_CAP].addr_word,
 			fg->sp[FG_SRAM_ACT_BATT_CAP].addr_byte, (u8 *)&cc_mah,
@@ -1024,9 +1026,44 @@ static int fg_save_learned_cap_to_sram(struct fg_dev *fg)
 		return rc;
 	}
 
-	fg_dbg(fg, FG_CAP_LEARN, "learned capacity %llduah/%dmah stored\n",
-		chip->cl.learned_cc_uah, cc_mah);
+	fg_dbg(fg, FG_CAP_LEARN, "battery capacity %llduah/%dmah stored\n",
+		capacity_uah, cc_mah);
 	return 0;
+}
+
+static int fg_set_manual_charge_full(struct fg_gen3_chip *chip, int capacity_uah)
+{
+	struct fg_dev *fg = &chip->fg;
+	bool update_sram;
+	int capacity_mah;
+	int rc = 0;
+
+	if (capacity_uah <= 0 || capacity_uah > S16_MAX * 1000 ||
+	    capacity_uah % 1000)
+		return -EINVAL;
+	capacity_mah = capacity_uah / 1000;
+
+	mutex_lock(&chip->cl.lock);
+	/* During profile loading the saved setting is applied at completion. */
+	update_sram = READ_ONCE(fg->soc_reporting_ready) &&
+		      !READ_ONCE(fg->battery_missing) &&
+		      capacity_uah != chip->cl.learned_cc_uah;
+	if (update_sram)
+		rc = fg_save_batt_capacity(fg, capacity_uah);
+	if (!rc)
+		rc = nx595j_battery_setting_write(fg->dev, NX595J_CHARGE_FULL,
+						  capacity_mah);
+	if (!rc) {
+		WRITE_ONCE(chip->manual_full_mah, capacity_mah);
+		if (update_sram)
+			chip->cl.learned_cc_uah = capacity_uah;
+	} else if (update_sram &&
+		   fg_save_batt_capacity(fg, chip->manual_full_mah * 1000)) {
+		pr_err("Error restoring the previous full-charge capacity\n");
+	}
+	mutex_unlock(&chip->cl.lock);
+
+	return rc;
 }
 
 #define CAPACITY_DELTA_DECIPCT	500
@@ -1063,7 +1100,7 @@ static int fg_load_learned_cap_from_sram(struct fg_dev *fg)
 			chip->cl.learned_cc_uah = chip->cl.nom_cap_uah;
 		}
 
-		rc = fg_save_learned_cap_to_sram(fg);
+		rc = fg_save_batt_capacity(fg, chip->cl.learned_cc_uah);
 		if (rc < 0)
 			pr_err("Error in saving learned_cc_uah, rc=%d\n", rc);
 	}
@@ -1148,7 +1185,7 @@ static void fg_cap_learning_post_process(struct fg_dev *fg)
 		}
 	}
 
-	rc = fg_save_learned_cap_to_sram(fg);
+	rc = fg_save_batt_capacity(fg, chip->cl.learned_cc_uah);
 	if (rc < 0)
 		pr_err("Error in saving learned_cc_uah, rc=%d\n", rc);
 
@@ -1280,7 +1317,8 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 
 	/* Initialize the starting point of learning capacity */
 	if (!chip->cl.active) {
-		if (fg->charge_status == POWER_SUPPLY_STATUS_CHARGING) {
+		if (!chip->manual_full_mah &&
+		    fg->charge_status == POWER_SUPPLY_STATUS_CHARGING) {
 			rc = fg_cap_learning_begin(fg, batt_soc);
 			chip->cl.active = (rc == 0);
 		} else {
@@ -2948,10 +2986,11 @@ done:
 			NOM_CAP_OFFSET, rc);
 	} else {
 		chip->cl.nom_cap_uah = (int)(buf[0] | buf[1] << 8) * 1000;
-		rc = fg_load_learned_cap_from_sram(fg);
-		if (rc < 0)
-			pr_err("Error in loading capacity learning data, rc:%d\n",
-				rc);
+		if (!READ_ONCE(chip->manual_full_mah)) {
+			rc = fg_load_learned_cap_from_sram(fg);
+			if (rc < 0)
+				pr_err("Error loading learned capacity, rc:%d\n", rc);
+		}
 	}
 
 	rc = fg_rconn_config(fg);
@@ -2963,7 +3002,18 @@ done:
 
 	fg_dbg(fg, FG_STATUS, "profile loaded successfully");
 out:
-	fg->soc_reporting_ready = true;
+	mutex_lock(&chip->cl.lock);
+	if (chip->manual_full_mah && !fg->battery_missing) {
+		int capacity_uah = chip->manual_full_mah * 1000;
+
+		rc = fg_save_batt_capacity(fg, capacity_uah);
+		if (!rc)
+			chip->cl.learned_cc_uah = capacity_uah;
+		else
+			pr_err("Error restoring full-charge capacity, rc:%d\n", rc);
+	}
+	WRITE_ONCE(fg->soc_reporting_ready, true);
+	mutex_unlock(&chip->cl.lock);
 	vote(fg->awake_votable, ESR_FCC_VOTER, true, 0);
 	schedule_delayed_work(&chip->pl_enable_work, msecs_to_jiffies(5000));
 	vote(fg->awake_votable, PROFILE_LOAD, false, 0);
@@ -3745,7 +3795,9 @@ static int fg_psy_get_property(struct power_supply *psy,
 		rc = fg_get_charge_counter_shadow(fg, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		pval->intval = chip->cl.learned_cc_uah;
+		pval->intval = READ_ONCE(chip->manual_full_mah) * 1000;
+		if (!pval->intval)
+			pval->intval = chip->cl.learned_cc_uah;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		rc = fg_get_charge_counter(fg, &pval->intval);
@@ -3934,6 +3986,12 @@ static int fg_psy_set_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		if (READ_ONCE(chip->manual_full_mah)) {
+			rc = fg_set_manual_charge_full(chip, pval->intval);
+			if (!rc)
+				power_supply_changed(psy);
+			break;
+		}
 		if (chip->cl.active) {
 			pr_warn("Capacity learning active!\n");
 			return 0;
@@ -3943,7 +4001,7 @@ static int fg_psy_set_property(struct power_supply *psy,
 			return -EINVAL;
 		}
 		chip->cl.learned_cc_uah = pval->intval;
-		rc = fg_save_learned_cap_to_sram(fg);
+		rc = fg_save_batt_capacity(fg, chip->cl.learned_cc_uah);
 		if (rc < 0)
 			pr_err("Error in saving learned_cc_uah, rc=%d\n", rc);
 		break;
@@ -5473,6 +5531,18 @@ static int fg_gen3_probe(struct platform_device *pdev)
 
 	if (chip->dt.use_esr_sw && !alarmtimer_get_rtcdev())
 		return -EPROBE_DEFER;
+
+	if (of_property_read_bool(fg->dev->of_node, "nubia,charge-full-storage")) {
+		rc = nx595j_battery_setting_read(fg->dev, NX595J_CHARGE_FULL,
+						 &chip->manual_full_mah);
+		if (rc == -EPROBE_DEFER)
+			return rc;
+		if (rc) {
+			dev_warn(fg->dev, "Full-charge capacity storage unavailable: %d\n",
+				 rc);
+			chip->manual_full_mah = NX595J_DEFAULT_CHARGE_FULL_MAH;
+		}
+	}
 
 	/* Initialize all work and alarms before any path can call fg_cleanup(). */
 	mutex_init(&fg->bus_lock);

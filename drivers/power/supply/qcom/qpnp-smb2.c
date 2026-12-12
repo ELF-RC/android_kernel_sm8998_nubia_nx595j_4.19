@@ -2,13 +2,10 @@
 /* Copyright (c) 2016-2017,2019-2020, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/bio.h>
-#include <linux/blkdev.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/module.h>
-#include <linux/mount.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/power_supply.h>
@@ -19,7 +16,7 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 #include <linux/regulator/machine.h>
-#include <linux/sizes.h>
+#include "nx595j-battery-settings.h"
 #include "smb-reg.h"
 #include "smb-lib.h"
 #include "storm-watch.h"
@@ -30,7 +27,6 @@
 #define NX595J_PROTECT_FV_UV	4199000
 /* Allow 10% headroom on 12 V: 13.2 V * 1.35 A = 17.82 W. */
 #define NX595J_PROTECT_USB_UA	1350000
-#define NX595J_PROTECT_OFFSET	(SZ_8K + SZ_4K)
 
 static struct smb_params v1_params = {
 	.fcc			= {
@@ -183,112 +179,6 @@ struct smb2 {
 	bool			protected;
 	bool			bad_part;
 };
-
-#ifdef CONFIG_BLOCK
-static int smb2_protect_misc_io(struct block_device *bdev, struct page *page,
-				unsigned int opf)
-{
-	struct bio *bio;
-	int rc;
-
-	bio = bio_alloc(GFP_KERNEL, 1);
-	if (!bio)
-		return -ENOMEM;
-
-	bio_set_dev(bio, bdev);
-	bio->bi_iter.bi_sector = NX595J_PROTECT_OFFSET >> SECTOR_SHIFT;
-	bio->bi_opf = opf;
-	if (bio_add_page(bio, page, SZ_4K, 0) == SZ_4K)
-		rc = submit_bio_wait(bio);
-	else
-		rc = -EIO;
-	bio_put(bio);
-
-	return rc;
-}
-
-static int smb2_protect_misc(struct smb2 *chip, bool write, bool *enabled)
-{
-	static const char magic[] = "NX595J charge protect v1";
-	struct device_node *ufs;
-	struct block_device *bdev;
-	struct device *dev;
-	struct page *page;
-	fmode_t mode = FMODE_READ | (write ? FMODE_WRITE : 0);
-	dev_t part;
-	u8 *data, state;
-	int rc;
-
-	part = name_to_dev_t("PARTLABEL=misc");
-	if (!part)
-		return write ? -ENODEV : -EPROBE_DEFER;
-
-	ufs = of_parse_phandle(chip->chg.dev->of_node,
-			      "nubia,charge-protect-storage", 0);
-	if (!ufs)
-		return -EINVAL;
-
-	bdev = blkdev_get_by_dev(part, mode, NULL);
-	if (IS_ERR(bdev)) {
-		of_node_put(ufs);
-		return PTR_ERR(bdev);
-	}
-
-	/* Only accept the internal UFS misc partition on this board. */
-	dev = disk_to_dev(bdev->bd_disk);
-	while (dev && dev->of_node != ufs)
-		dev = dev->parent;
-	of_node_put(ufs);
-	rc = -EINVAL;
-	if (!dev || i_size_read(bdev->bd_inode) != SZ_1M ||
-	    bdev_logical_block_size(bdev) > SZ_4K)
-		goto put_bdev;
-
-	if (write && bdev_read_only(bdev)) {
-		rc = -EROFS;
-		goto put_bdev;
-	}
-
-	rc = -ENOMEM;
-	page = alloc_page(GFP_KERNEL);
-	if (!page)
-		goto put_bdev;
-
-	rc = smb2_protect_misc_io(bdev, page, REQ_OP_READ);
-	if (rc)
-		goto free_page;
-	data = page_address(page);
-	state = data[sizeof(magic)];
-	/* Do not overwrite any data other than an existing protection record. */
-	if (memchr_inv(data, 0, SZ_4K) &&
-	    (memcmp(data, magic, sizeof(magic)) || state > 1 ||
-	     memchr_inv(data + sizeof(magic) + 1, 0,
-			SZ_4K - sizeof(magic) - 1))) {
-		rc = -EEXIST;
-		goto free_page;
-	}
-
-	if (!write) {
-		*enabled = state;
-	} else if (state != *enabled) {
-		memcpy(data, magic, sizeof(magic));
-		data[sizeof(magic)] = *enabled;
-		rc = smb2_protect_misc_io(bdev, page,
-					 REQ_OP_WRITE | REQ_PREFLUSH | REQ_FUA);
-	}
-
-free_page:
-	__free_page(page);
-put_bdev:
-	blkdev_put(bdev, mode);
-	return rc;
-}
-#else
-static int smb2_protect_misc(struct smb2 *chip, bool write, bool *enabled)
-{
-	return -EOPNOTSUPP;
-}
-#endif
 
 static int __debug_mask;
 
@@ -1413,6 +1303,24 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 	return 0;
 }
 
+static int smb2_set_charge_full(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	struct power_supply *bms;
+	int rc;
+
+	bms = power_supply_get_by_phandle(chg->dev->of_node,
+					  "nubia,charge-full-gauge");
+	if (IS_ERR(bms))
+		return PTR_ERR(bms);
+	if (!bms)
+		return -EAGAIN;
+
+	rc = power_supply_set_property(bms, POWER_SUPPLY_PROP_CHARGE_FULL, val);
+	power_supply_put(bms);
+	return rc;
+}
+
 static int smb2_batt_set_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		const union power_supply_propval *val)
@@ -1435,6 +1343,9 @@ static int smb2_batt_set_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		rc = smblib_set_prop_batt_capacity(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		rc = smb2_set_charge_full(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 		vote(chg->pl_disable_votable, USER_VOTER, (bool)val->intval, 0);
@@ -1514,7 +1425,12 @@ static int smb2_batt_set_prop(struct power_supply *psy,
 static int smb2_batt_prop_is_writeable(struct power_supply *psy,
 		enum power_supply_property psp)
 {
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		return of_property_read_bool(chg->dev->of_node,
+					     "nubia,charge-full-gauge");
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
@@ -1575,7 +1491,9 @@ static ssize_t protect_store(struct device *dev, struct device_attribute *attr,
 	if (enabled != chip->protected) {
 		rc = smb2_protect_limits(chg, enabled);
 		if (!rc)
-			rc = smb2_protect_misc(chip, true, &enabled);
+			rc = nx595j_battery_setting_write(chg->dev,
+							  NX595J_CHARGE_PROTECT,
+							  enabled);
 		if (!rc)
 			WRITE_ONCE(chip->protected, enabled);
 		else if (smb2_protect_limits(chg, chip->protected))
@@ -2757,14 +2675,19 @@ static int smb2_probe(struct platform_device *pdev)
 	chip->has_protect = of_property_read_bool(chg->dev->of_node,
 						 "nubia,charge-protect-storage");
 	if (chip->has_protect) {
+		int stored_protect;
+
 		mutex_init(&chip->protect_lock);
-		rc = smb2_protect_misc(chip, false, &chip->protected);
+		rc = nx595j_battery_setting_read(chg->dev, NX595J_CHARGE_PROTECT,
+						 &stored_protect);
 		if (rc == -EPROBE_DEFER)
 			return rc;
 		if (rc) {
 			dev_warn(chg->dev, "Charge protection storage unavailable: %d\n",
 				 rc);
 			chip->has_protect = false;
+		} else {
+			chip->protected = stored_protect;
 		}
 	}
 

@@ -420,6 +420,14 @@ First Level Node - FG Gen3 device
 		    to be configured in conjunction with the charger side
 		    configuration for proper functionality.
 
+ - nubia,charge-full-storage
+	Usage:      optional, NX595J only
+	Value type: <phandle>
+	Definition: Internal UFS controller holding the 1 MiB misc partition.
+		    The board reserves bytes 0x2000 through 0x2fff in the
+		    Android vendor area of misc for a persistent full-charge
+		    capacity set by the user.
+
 - qcom,slope-limit-temp-threshold
 	Usage:      optional
 	Value type: <u32>
