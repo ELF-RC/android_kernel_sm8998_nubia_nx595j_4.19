@@ -27,13 +27,14 @@ static const struct nx595j_misc_slot nx595j_misc_slots[] = {
 		.offset = SZ_8K + SZ_4K,
 		.max = 1,
 	},
-	[NX595J_CHARGE_FULL] = {
+	[NX595J_CHARGE_FULL_DESIGN] = {
 		.storage = "nubia,charge-full-storage",
+		/* Treat the legacy saved capacity as the design capacity. */
 		.magic = "NX595J charge full v1",
 		.offset = SZ_8K,
 		.min = 1,
 		.max = S16_MAX,
-		.default_value = NX595J_DEFAULT_CHARGE_FULL_MAH,
+		.default_value = NX595J_DEFAULT_DESIGN_CAPACITY_MAH,
 	},
 };
 

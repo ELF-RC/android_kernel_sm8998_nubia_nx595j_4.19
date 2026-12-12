@@ -1294,8 +1294,8 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 	return 0;
 }
 
-static int smb2_set_charge_full(struct smb_charger *chg,
-				const union power_supply_propval *val)
+static int smb2_set_design_capacity(struct smb_charger *chg,
+				     const union power_supply_propval *val)
 {
 	struct power_supply *bms;
 	int rc;
@@ -1307,7 +1307,8 @@ static int smb2_set_charge_full(struct smb_charger *chg,
 	if (!bms)
 		return -EAGAIN;
 
-	rc = power_supply_set_property(bms, POWER_SUPPLY_PROP_CHARGE_FULL, val);
+	rc = power_supply_set_property(bms, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+				       val);
 	power_supply_put(bms);
 	return rc;
 }
@@ -1335,8 +1336,8 @@ static int smb2_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		rc = smblib_set_prop_batt_capacity(chg, val);
 		break;
-	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		rc = smb2_set_charge_full(chg, val);
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		rc = smb2_set_design_capacity(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 		vote(chg->pl_disable_votable, USER_VOTER, (bool)val->intval, 0);
@@ -1419,7 +1420,7 @@ static int smb2_batt_prop_is_writeable(struct power_supply *psy,
 	struct smb_charger *chg = power_supply_get_drvdata(psy);
 
 	switch (psp) {
-	case POWER_SUPPLY_PROP_CHARGE_FULL:
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		return of_property_read_bool(chg->dev->of_node,
 					     "nubia,charge-full-gauge");
 	case POWER_SUPPLY_PROP_STATUS:

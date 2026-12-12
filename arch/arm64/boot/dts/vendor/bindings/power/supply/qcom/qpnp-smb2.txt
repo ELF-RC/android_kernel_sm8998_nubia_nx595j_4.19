@@ -154,8 +154,8 @@ Charger specific properties:
 - nubia,charge-full-gauge
   Usage:      optional, NX595J only
   Value type: <phandle>
-  Definition: Fuel gauge with persistent writable full-charge capacity,
-		used for writes to the battery power supply's charge_full.
+  Definition: Fuel gauge reporting a persistent writable design capacity,
+		used for writes to the battery supply's charge_full_design.
 
 - qcom,suspend-input-on-debug-batt
   Usage:      optional

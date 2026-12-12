@@ -425,8 +425,8 @@ First Level Node - FG Gen3 device
 	Value type: <phandle>
 	Definition: Internal UFS controller holding the 1 MiB misc partition.
 		    The board reserves bytes 0x2000 through 0x2fff in the
-		    Android vendor area of misc for a persistent full-charge
-		    capacity set by the user.
+		    Android vendor area of misc for a persistent battery
+		    design capacity set by the user.
 
 - qcom,slope-limit-temp-threshold
 	Usage:      optional
