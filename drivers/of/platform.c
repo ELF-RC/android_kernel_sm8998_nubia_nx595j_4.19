@@ -62,6 +62,12 @@ struct platform_device *of_find_device_by_node(struct device_node *np)
 EXPORT_SYMBOL(of_find_device_by_node);
 
 #ifdef CONFIG_OF_ADDRESS
+static bool of_platform_nx595j_soc(const struct device_node *node)
+{
+	return of_node_is_root(node->parent) && !strcmp(node->name, "soc") &&
+	       of_machine_is_compatible("nubia,nx595j");
+}
+
 /*
  * The following routines scan a subtree and registers a device for
  * each applicable node.
@@ -152,8 +158,7 @@ struct platform_device *of_device_alloc(struct device_node *np,
 	dev->dev.parent = parent ? : &platform_bus;
 
 	/* NX595J vendor policy labels the original /sys/devices/soc tree. */
-	if (!parent && of_node_is_root(np->parent) && !strcmp(np->name, "soc") &&
-	    of_machine_is_compatible("nubia,nx595j"))
+	if (!parent && of_platform_nx595j_soc(np))
 		dev->dev.parent = NULL;
 
 	if (bus_id)
@@ -182,6 +187,7 @@ static struct platform_device *of_platform_device_create_pdata(
 					struct device *parent)
 {
 	struct platform_device *dev;
+	int ret;
 
 	if (!of_device_is_available(np) ||
 	    of_node_test_and_set_flag(np, OF_POPULATED))
@@ -202,6 +208,14 @@ static struct platform_device *of_platform_device_create_pdata(
 	if (of_device_add(dev) != 0) {
 		platform_device_put(dev);
 		goto err_clear_flag;
+	}
+
+	/* Keep the normal platform path as an alias for the vendor path. */
+	if (!dev->dev.parent && of_platform_nx595j_soc(np)) {
+		ret = sysfs_create_link(&platform_bus.kobj, &dev->dev.kobj,
+					dev_name(&dev->dev));
+		if (ret)
+			dev_warn(&dev->dev, "Could not add platform alias: %d\n", ret);
 	}
 
 	return dev;
@@ -580,12 +594,16 @@ int of_platform_device_destroy(struct device *dev, void *data)
 	of_node_clear_flag(dev->of_node, OF_POPULATED);
 	of_node_clear_flag(dev->of_node, OF_POPULATED_BUS);
 
-	if (dev->bus == &platform_bus_type)
+	if (dev->bus == &platform_bus_type) {
+		if (!dev->parent && of_platform_nx595j_soc(dev->of_node))
+			sysfs_delete_link(&platform_bus.kobj, &dev->kobj,
+					  dev_name(dev));
 		platform_device_unregister(to_platform_device(dev));
 #ifdef CONFIG_ARM_AMBA
-	else if (dev->bus == &amba_bustype)
+	} else if (dev->bus == &amba_bustype) {
 		amba_device_unregister(to_amba_device(dev));
 #endif
+	}
 
 	return 0;
 }
