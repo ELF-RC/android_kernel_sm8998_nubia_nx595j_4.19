@@ -32,6 +32,8 @@ jobs:
             kernelsu: false
           - tag: KernelSU
             kernelsu: true
+          - tag: dev
+            kernelsu: true
 
     env:
       ARCH: arm64
@@ -96,6 +98,13 @@ jobs:
           scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
             -e KSU -e KSU_TAMPER_SYSCALL_TABLE \
             -e KSU_THRONE_TRACKER_ALWAYS_THREADED -e KSU_ENABLE_FULL_UID_CHECKS
+
+      - name: Enable dev diagnostics
+        if: matrix.tag == 'dev'
+        run: |
+          scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
+            -e SECURITY_SELINUX_DEVELOP -e SECURITY_SELINUX_FORCE_PERMISSIVE \
+            -e NUBIA_NX595J_BOOTLOG --set-val LOG_BUF_SHIFT 20
 
       - name: Configure and build kernel
         env:

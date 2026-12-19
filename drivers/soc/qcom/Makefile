@@ -101,6 +101,7 @@ obj-$(CONFIG_ICNSS) += msm_icnss.o
 msm_icnss-y := icnss.o
 msm_icnss-$(CONFIG_ICNSS_QMI) += icnss_qmi.o wlan_firmware_service_v01.o
 obj-$(CONFIG_NUBIA_NX595J_WIFI) += nx595j-wifi.o
+obj-$(CONFIG_NUBIA_NX595J_BOOTLOG) += nx595j-bootlog.o
 obj-$(CONFIG_RMNET_CTL) += rmnet_ctl/
 obj-$(CONFIG_QCOM_CX_IPEAK) += cx_ipeak.o
 obj-$(CONFIG_QTI_L2_REUSE) += l2_reuse.o
