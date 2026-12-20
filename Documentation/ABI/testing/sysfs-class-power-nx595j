@@ -12,7 +12,8 @@ Description:
 		current is capped at 1350000 uA (17.82 W at 13.2 V, allowing
 		for tolerance on the supported 12 V input). Existing lower
 		limits still apply. Protected charging uses only PMI8998's
-		USB path.
+		USB path. Charging resumes at least 60 mV below the effective
+		float voltage.
 
 		Writing 0 removes these limits and restores normal policy.
 

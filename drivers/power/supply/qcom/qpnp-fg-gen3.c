@@ -1504,14 +1504,10 @@ static int fg_adjust_ki_coeff_full_soc(struct fg_dev *fg, int batt_temp)
 	return 0;
 }
 
-static int fg_set_recharge_voltage(struct fg_dev *fg, int voltage_mv)
+static int fg_program_recharge_voltage(struct fg_dev *fg, int voltage_mv)
 {
-	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	u8 buf;
 	int rc;
-
-	if (chip->dt.auto_recharge_soc)
-		return 0;
 
 	/* This configuration is available only for pmicobalt v2.0 and above */
 	if (fg->wa_flags & PMI8998_V1_REV_WA)
@@ -1536,6 +1532,16 @@ static int fg_set_recharge_voltage(struct fg_dev *fg, int voltage_mv)
 
 	fg->last_recharge_volt_mv = voltage_mv;
 	return 0;
+}
+
+static int fg_set_recharge_voltage(struct fg_dev *fg, int voltage_mv)
+{
+	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
+
+	if (chip->dt.auto_recharge_soc)
+		return 0;
+
+	return fg_program_recharge_voltage(fg, voltage_mv);
 }
 
 static int fg_configure_full_soc(struct fg_dev *fg, int bsoc)
@@ -1904,13 +1910,47 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 	return 0;
 }
 
+#define NX595J_RECHARGE_HYSTERESIS_UV	60000
+
+static int fg_adjust_nx595j_recharge_voltage(struct fg_gen3_chip *chip)
+{
+	struct fg_dev *fg = &chip->fg;
+	struct votable *fv = find_votable("FV");
+	int recharge_mv = chip->dt.recharge_volt_thr_mv;
+	int float_uv = 0;
+	int rc;
+
+	if (!fv || !READ_ONCE(fg->soc_reporting_ready) ||
+	    READ_ONCE(fg->battery_missing))
+		return 0;
+
+	mutex_lock(&fg->charge_full_lock);
+	lock_votable(fv);
+	if (get_client_vote_locked(fv, BATTERY_PROTECT_VOTER) > 0)
+		float_uv = get_effective_result_locked(fv);
+	unlock_votable(fv);
+
+	/* PMI8998 restarts on VBAT_LT_RECHG even in auto-recharge SOC mode. */
+	if (float_uv > NX595J_RECHARGE_HYSTERESIS_UV)
+		recharge_mv = min(recharge_mv,
+				  (float_uv - NX595J_RECHARGE_HYSTERESIS_UV) /
+				  1000);
+	rc = fg_program_recharge_voltage(fg, recharge_mv);
+	mutex_unlock(&fg->charge_full_lock);
+
+	return rc;
+}
+
 static int fg_adjust_recharge_voltage(struct fg_dev *fg)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	int rc, recharge_volt_mv;
 
-	if (chip->dt.auto_recharge_soc)
+	if (chip->dt.auto_recharge_soc) {
+		if (of_machine_is_compatible("nubia,nx595j"))
+			return fg_adjust_nx595j_recharge_voltage(chip);
 		return 0;
+	}
 
 	fg_dbg(fg, FG_STATUS, "health: %d chg_status: %d chg_done: %d\n",
 		fg->health, fg->charge_status, fg->charge_done);
