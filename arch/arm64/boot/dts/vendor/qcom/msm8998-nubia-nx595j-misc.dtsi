@@ -12,12 +12,11 @@
 #include <dt-bindings/input/input.h>
 
 &soc {
-#ifdef CONFIG_NUBIA_NX595J_BOOTLOG
+	/* Only the dev kernel includes the driver that uses this partition. */
 	bootlog {
 		compatible = "nubia,nx595j-bootlog";
 		nubia,storage = <&ufs1>;
 	};
-#endif
 
 	gpio_keys {
 		compatible = "gpio-keys";

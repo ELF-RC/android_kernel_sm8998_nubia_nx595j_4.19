@@ -144,6 +144,10 @@ jobs:
           "$magiskboot" split "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz-dtb"
           test -s kernel
           test -s kernel_dtb
+          if [ "$TAG" = dev ]; then
+            # Each NX595J board revision needs the logger's UFS binding.
+            test "$(grep -aoF 'nubia,nx595j-bootlog' kernel_dtb | wc -l)" -eq 3
+          fi
           cd "$pack"
           "$magiskboot" unpack -h stock.img
           cp split/kernel split/kernel_dtb .

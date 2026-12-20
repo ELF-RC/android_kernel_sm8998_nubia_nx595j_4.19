@@ -278,10 +278,6 @@ dtb-$(CONFIG_ARCH_MSM8998) += msm8998-mtp-NX595J.dtb \
 		msm8998-v2-mtp-NX595J.dtb \
 		msm8998-v2.1-mtp-NX595J.dtb
 
-ifeq ($(CONFIG_NUBIA_NX595J_BOOTLOG),y)
-$(obj)/%-NX595J.dtb: dtc_cpp_flags += -DCONFIG_NUBIA_NX595J_BOOTLOG
-endif
-
 ifeq ($(CONFIG_BUILD_ARM64_DT_OVERLAY),y)
         dtbo-$(CONFIG_ARCH_SDM660) += \
                 sdm660-mtp-external-codec-overlay.dtbo \
