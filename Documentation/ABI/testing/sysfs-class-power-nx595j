@@ -15,7 +15,14 @@ Description:
 		USB path. Charging resumes at least 60 mV below the effective
 		float voltage.
 
-		Writing 0 removes these limits and restores normal policy.
+		In this mode battery/capacity reports the percentage of the
+		protected range. It initially uses the NX595J SCUD pack's
+		reference SOC (88%), then uses the gauge SOC from a charging
+		cycle terminated at the protected float voltage. This reference
+		is kept in RAM; gauge SOC and learned capacity are unchanged.
+
+		Writing 0 removes these limits and restores normal policy and
+		the unscaled battery percentage.
 
 What:		/sys/class/power_supply/battery/charge_full_design
 Date:		December 2026

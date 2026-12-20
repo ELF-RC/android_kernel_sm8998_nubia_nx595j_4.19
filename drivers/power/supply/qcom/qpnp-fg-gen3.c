@@ -1617,7 +1617,9 @@ static int fg_charge_full_update(struct fg_dev *fg)
 		msoc, bsoc, fg->health, fg->charge_status,
 		fg->charge_full);
 	if (fg->charge_done && !fg->charge_full) {
-		if (msoc >= 99 && fg->health == POWER_SUPPLY_HEALTH_GOOD) {
+		/* Protected termination does not establish a new FG full SOC. */
+		if (msoc >= 99 && fg->health == POWER_SUPPLY_HEALTH_GOOD &&
+		    !fg_charge_is_protected()) {
 			fg_dbg(fg, FG_STATUS, "Setting charge_full to true\n");
 			fg->charge_full = true;
 			/*
@@ -1834,7 +1836,7 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	union power_supply_propval prop = {0, };
 	int rc, msoc, recharge_soc, new_recharge_soc = 0;
-	bool recharge_soc_status;
+	bool recharge_soc_status, protected;
 
 	if (!chip->dt.auto_recharge_soc)
 		return 0;
@@ -1849,12 +1851,15 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 
 	recharge_soc = chip->dt.recharge_soc_thr;
 	recharge_soc_status = fg->recharge_soc_adjusted;
+	protected = fg_charge_is_protected();
+	if (protected && !recharge_soc_status)
+		return 0;
+
 	/*
-	 * If the input is present and charging had been terminated, adjust
-	 * the recharge SOC threshold based on the monotonic SOC at which
-	 * the charge termination had happened.
+	 * Adjust SOC recharge after normal termination. Protection on NX595J
+	 * uses the separate voltage threshold and keeps the default SOC.
 	 */
-	if (is_input_present(fg)) {
+	if (!protected && is_input_present(fg)) {
 		if (fg->charge_done) {
 			if (!fg->recharge_soc_adjusted) {
 				/* Get raw monotonic SOC for calculation */
@@ -1870,9 +1875,7 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 								recharge_soc);
 				fg->recharge_soc_adjusted = true;
 			} else {
-				/* Protected charging can terminate below 99%. */
-				if (fg->health != POWER_SUPPLY_HEALTH_GOOD ||
-				    fg_charge_is_protected())
+				if (fg->health != POWER_SUPPLY_HEALTH_GOOD)
 					return 0;
 
 				/*

@@ -27,6 +27,9 @@
 #define NX595J_PROTECT_FV_UV	4199000
 /* Allow 10% headroom on 12 V: 13.2 V * 1.35 A = 17.82 W. */
 #define NX595J_PROTECT_USB_UA	1350000
+/* Initial SOC estimate from the SCUD pack at the protected float voltage. */
+#define NX595J_PROTECT_FULL_SOC	88
+#define NX595J_PROTECT_TERM_WINDOW_UV	30000
 
 static struct smb_params v1_params = {
 	.fcc			= {
@@ -175,6 +178,7 @@ struct smb2 {
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
 	struct mutex		protect_lock;
+	int			protect_full_soc;
 	bool			has_protect;
 	bool			protected;
 	bool			bad_part;
@@ -529,6 +533,58 @@ static int smb2_protect_limits(struct smb_charger *chg, bool enabled)
 	 * progress or direct charging that was active before the vote.
 	 */
 	return smb2_stop_direct_charger(chg);
+}
+
+static int smb2_get_batt_capacity(struct smb2 *chip,
+				  union power_supply_propval *val)
+{
+	struct smb_charger *chg = &chip->chg;
+	union power_supply_propval ready;
+	int rc, full_soc;
+
+	rc = smblib_get_prop_batt_capacity(chg, val);
+	if (rc || !READ_ONCE(chip->protected) || chg->fake_capacity >= 0 ||
+	    val->intval <= 0 || val->intval >= 100)
+		return rc;
+
+	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_SOC_REPORTING_READY,
+				     &ready) || !ready.intval)
+		return 0;
+
+	/* Scale only the battery percentage consumed by Android. */
+	full_soc = READ_ONCE(chip->protect_full_soc) ?: NX595J_PROTECT_FULL_SOC;
+	val->intval = min(100, DIV_ROUND_CLOSEST(val->intval * 100, full_soc));
+
+	return 0;
+}
+
+static void smb2_update_protected_full_soc(struct smb2 *chip)
+{
+	struct smb_charger *chg = &chip->chg;
+	union power_supply_propval prop;
+	int fv_uv;
+
+	if (!chip->protected ||
+	    smblib_get_prop_batt_charge_done(chg, &prop) || !prop.intval ||
+	    smblib_get_prop_usb_online(chg, &prop) || !prop.intval ||
+	    smblib_get_prop_batt_health(chg, &prop) ||
+	    prop.intval != POWER_SUPPLY_HEALTH_GOOD)
+		return;
+
+	/* Ignore termination under a lower limit, such as a thermal vote. */
+	fv_uv = get_client_vote(chg->fv_votable, BATTERY_PROTECT_VOTER);
+	if (fv_uv <= 0 || get_effective_result(chg->fv_votable) != fv_uv ||
+	    smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop) ||
+	    abs(prop.intval - fv_uv) > NX595J_PROTECT_TERM_WINDOW_UV)
+		return;
+
+	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_SOC_REPORTING_READY,
+				     &prop) || !prop.intval ||
+	    smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_REAL_CAPACITY,
+				     &prop) || prop.intval < 50 || prop.intval > 100)
+		return;
+
+	WRITE_ONCE(chip->protect_full_soc, prop.intval);
 }
 
 static int smb2_usb_get_prop(struct power_supply *psy,
@@ -1160,6 +1216,7 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 		union power_supply_propval *val)
 {
 	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	struct smb2 *chip = container_of(chg, struct smb2, chg);
 	int rc = 0;
 	union power_supply_propval pval = {0, };
 
@@ -1186,7 +1243,7 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_batt_charge_type(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		rc = smblib_get_prop_batt_capacity(chg, val);
+		rc = smb2_get_batt_capacity(chip, val);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smblib_get_prop_system_temp_level(chg, val);
@@ -1486,10 +1543,12 @@ static ssize_t protect_store(struct device *dev, struct device_attribute *attr,
 			rc = nx595j_battery_setting_write(chg->dev,
 							  NX595J_CHARGE_PROTECT,
 							  enabled);
-		if (!rc)
+		if (!rc) {
 			WRITE_ONCE(chip->protected, enabled);
-		else if (smb2_protect_limits(chg, chip->protected))
+			smb2_update_protected_full_soc(chip);
+		} else if (smb2_protect_limits(chg, chip->protected)) {
 			dev_err(chg->dev, "Failed to restore charge protection\n");
+		}
 
 		power_supply_changed(chg->batt_psy);
 		power_supply_changed(chg->usb_psy);
@@ -2237,6 +2296,21 @@ static int smb2_chg_config_init(struct smb2 *chip)
  * DETERMINE INITIAL STATUS *
  ****************************/
 
+static irqreturn_t smb2_handle_chg_state_change(int irq, void *data)
+{
+	struct smb_irq_data *irq_data = data;
+	struct smb_charger *chg = irq_data->parent_data;
+	struct smb2 *chip = container_of(chg, struct smb2, chg);
+
+	if (chip->has_protect) {
+		mutex_lock(&chip->protect_lock);
+		smb2_update_protected_full_soc(chip);
+		mutex_unlock(&chip->protect_lock);
+	}
+
+	return smblib_handle_chg_state_change(irq, data);
+}
+
 static int smb2_determine_initial_status(struct smb2 *chip)
 {
 	struct smb_irq_data irq_data = {chip, "determine-initial-status"};
@@ -2247,7 +2321,7 @@ static int smb2_determine_initial_status(struct smb2 *chip)
 	smblib_handle_usb_plugin(0, &irq_data);
 	smblib_handle_usb_typec_change(0, &irq_data);
 	smblib_handle_usb_source_change(0, &irq_data);
-	smblib_handle_chg_state_change(0, &irq_data);
+	smb2_handle_chg_state_change(0, &irq_data);
 	smblib_handle_icl_change(0, &irq_data);
 	smblib_handle_batt_temp_changed(0, &irq_data);
 	smblib_handle_wdog_bark(0, &irq_data);
@@ -2267,7 +2341,7 @@ static const struct smb_irq_info smb2_irqs[] = {
 	},
 	[CHG_STATE_CHANGE_IRQ] = {
 		.name		= "chg-state-change",
-		.handler	= smblib_handle_chg_state_change,
+		.handler	= smb2_handle_chg_state_change,
 		.wake		= true,
 	},
 	[STEP_CHG_STATE_CHANGE_IRQ] = {
