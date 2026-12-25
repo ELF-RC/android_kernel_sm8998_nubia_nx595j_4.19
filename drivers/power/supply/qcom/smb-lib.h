@@ -379,6 +379,7 @@ struct smb_charger {
 	/* battery profile */
 	int			batt_profile_fcc_ua;
 	int			batt_profile_fv_uv;
+	int			protect_usb_icl_ua;
 
 	/* qnovo */
 	int			usb_icl_delta_ua;

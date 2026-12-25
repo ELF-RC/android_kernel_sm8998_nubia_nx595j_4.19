@@ -2,10 +2,13 @@
 /* Copyright (c) 2016-2017,2019-2020, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/bio.h>
+#include <linux/blkdev.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/module.h>
+#include <linux/mount.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/power_supply.h>
@@ -16,12 +19,17 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 #include <linux/regulator/machine.h>
+#include <linux/sizes.h>
 #include "smb-reg.h"
 #include "smb-lib.h"
 #include "storm-watch.h"
 #include <linux/pmic-voter.h>
 
 #define SMB2_DEFAULT_WPWR_UW	8000000
+#define NX595J_PROTECT_FV_UV	4190000
+#define NX595J_PROTECT_USB_UA	1350000
+#define NX595J_PROTECT_OFFSET	(SZ_8K + SZ_4K)
+#define NX595J_PROTECT_TERM_WINDOW_UV	30000
 
 static struct smb_params v1_params = {
 	.fcc			= {
@@ -170,7 +178,115 @@ struct smb2 {
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
 	bool			bad_part;
+	struct mutex		protect_lock;
+	bool			has_protect;
+	bool			protect_pending;
+	int			protect_fv_uv;
 };
+
+#ifdef CONFIG_BLOCK
+static int smb2_protect_misc_io(struct block_device *bdev, struct page *page,
+				unsigned int opf)
+{
+	struct bio *bio;
+	int rc = -EIO;
+
+	bio = bio_alloc(GFP_KERNEL, 1);
+	if (!bio)
+		return -ENOMEM;
+
+	bio_set_dev(bio, bdev);
+	bio->bi_iter.bi_sector = NX595J_PROTECT_OFFSET >> SECTOR_SHIFT;
+	bio->bi_opf = opf;
+	if (bio_add_page(bio, page, SZ_4K, 0) == SZ_4K)
+		rc = submit_bio_wait(bio);
+	bio_put(bio);
+
+	return rc;
+}
+
+static int smb2_protect_misc(struct smb2 *chip, bool write, bool *enabled)
+{
+	static const char magic[] = "NX595J charge protect v1";
+	struct block_device *bdev;
+	struct device_node *ufs;
+	struct device *dev;
+	struct page *page;
+	fmode_t mode = FMODE_READ | (write ? FMODE_WRITE : 0);
+	dev_t part;
+	u8 *data, state;
+	int rc;
+
+	part = name_to_dev_t("PARTLABEL=misc");
+	if (!part)
+		return write ? -ENODEV : -EPROBE_DEFER;
+
+	ufs = of_parse_phandle(chip->chg.dev->of_node,
+			      "nubia,charge-protect-storage", 0);
+	if (!ufs)
+		return -EINVAL;
+
+	bdev = blkdev_get_by_dev(part, mode, NULL);
+	if (IS_ERR(bdev)) {
+		of_node_put(ufs);
+		return PTR_ERR(bdev);
+	}
+
+	/* Only accept the internal UFS misc partition on this board. */
+	dev = disk_to_dev(bdev->bd_disk);
+	while (dev && dev->of_node != ufs)
+		dev = dev->parent;
+	of_node_put(ufs);
+	rc = -EINVAL;
+	if (!dev || i_size_read(bdev->bd_inode) != SZ_1M ||
+	    bdev_logical_block_size(bdev) > SZ_4K)
+		goto put_bdev;
+	if (write && bdev_read_only(bdev)) {
+		rc = -EROFS;
+		goto put_bdev;
+	}
+
+	rc = -ENOMEM;
+	page = alloc_page(GFP_KERNEL);
+	if (!page)
+		goto put_bdev;
+
+	rc = smb2_protect_misc_io(bdev, page, REQ_OP_READ);
+	if (rc)
+		goto free_page;
+
+	data = page_address(page);
+	state = data[sizeof(magic)];
+	/* An empty slot is off; leave all unrecognized data intact. */
+	if (memchr_inv(data, 0, SZ_4K) &&
+	    (memcmp(data, magic, sizeof(magic)) || state > 1 ||
+	     memchr_inv(data + sizeof(magic) + 1, 0,
+			SZ_4K - sizeof(magic) - 1))) {
+		rc = -EEXIST;
+		goto free_page;
+	}
+
+	if (!write) {
+		*enabled = state;
+	} else if (state != *enabled) {
+		memcpy(data, magic, sizeof(magic));
+		data[sizeof(magic)] = *enabled;
+		rc = smb2_protect_misc_io(bdev, page,
+					 REQ_OP_WRITE | REQ_PREFLUSH | REQ_FUA);
+	}
+
+free_page:
+	__free_page(page);
+put_bdev:
+	blkdev_put(bdev, mode);
+	return rc;
+}
+#else
+static int smb2_protect_misc(struct smb2 *chip, bool write, bool *enabled)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 static int __debug_mask;
 
@@ -716,8 +832,14 @@ static int smb2_usb_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_LIMIT:
 		if (!of_property_read_bool(chg->dev->of_node,
 					    "nubia,direct-charger") ||
-		    (val->intval && val->intval != WP502X_VBUS_UV))
-			return -EINVAL;
+		    (val->intval && val->intval != WP502X_VBUS_UV)) {
+			rc = -EINVAL;
+			break;
+		}
+		if (val->intval && chg->protect_usb_icl_ua) {
+			rc = -EBUSY;
+			break;
+		}
 		rc = smblib_wp502x_hold_5v(chg, val->intval != 0);
 		break;
 	default:
@@ -918,11 +1040,15 @@ static int smb2_usb_main_set_prop(struct power_supply *psy,
 {
 	struct smb2 *chip = power_supply_get_drvdata(psy);
 	struct smb_charger *chg = &chip->chg;
+	int fv_uv;
 	int rc = 0;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		rc = smblib_set_charge_param(chg, &chg->param.fv, val->intval);
+		fv_uv = val->intval;
+		if (chip->protect_fv_uv)
+			fv_uv = min(fv_uv, chip->protect_fv_uv);
+		rc = smblib_set_charge_param(chg, &chg->param.fv, fv_uv);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		rc = smblib_set_charge_param(chg, &chg->param.fcc, val->intval);
@@ -1122,11 +1248,62 @@ static enum power_supply_property smb2_batt_props[] = {
 	POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE,
 };
 
+static int smb2_get_batt_capacity(struct smb2 *chip,
+				 union power_supply_propval *val)
+{
+	struct smb_charger *chg = &chip->chg;
+	union power_supply_propval prop;
+	int rc, full_uv, span_uv, batt_uv, progress_uv, soc;
+
+	rc = smblib_get_prop_batt_capacity(chg, val);
+	if (rc || !chip->protect_fv_uv || chg->fake_capacity >= 0 ||
+	    val->intval <= 0)
+		return rc;
+
+	full_uv = chip->protect_fv_uv;
+	span_uv = get_client_vote(chg->fv_votable, BATT_PROFILE_VOTER) - full_uv;
+	if (span_uv <= 0)
+		return 0;
+
+	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_SOC_REPORTING_READY,
+				     &prop) || !prop.intval ||
+	    smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop))
+		return 0;
+	batt_uv = prop.intval;
+
+	if (!smblib_get_prop_usb_online(chg, &prop)) {
+		if (!prop.intval) {
+			/* Avoid reporting a drop in charge from load-induced sag. */
+			if (!smblib_get_prop_from_bms(chg,
+					POWER_SUPPLY_PROP_VOLTAGE_OCV, &prop))
+				batt_uv = max(batt_uv, prop.intval);
+		} else if (batt_uv >= full_uv - NX595J_PROTECT_TERM_WINDOW_UV &&
+			   get_effective_result(chg->fv_votable) == full_uv &&
+			   !smblib_get_prop_batt_charge_done(chg, &prop) &&
+			   prop.intval && !smblib_get_prop_batt_health(chg, &prop) &&
+			   prop.intval == POWER_SUPPLY_HEALTH_GOOD) {
+			/* Allow for ADC offset when the PMIC confirms termination. */
+			batt_uv = full_uv;
+		}
+	}
+	if (batt_uv >= full_uv) {
+		val->intval = 100;
+		return 0;
+	}
+
+	/* Keep the gauge scale below the upper window and blend into 100%. */
+	soc = min(val->intval, 99);
+	progress_uv = max(batt_uv - (full_uv - span_uv), 0);
+	val->intval = soc + (100 - soc) * progress_uv / span_uv;
+	return 0;
+}
+
 static int smb2_batt_get_prop(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
 {
 	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	struct smb2 *chip = container_of(chg, struct smb2, chg);
 	int rc = 0;
 	union power_supply_propval pval = {0, };
 
@@ -1153,7 +1330,7 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_batt_charge_type(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		rc = smblib_get_prop_batt_capacity(chg, val);
+		rc = smb2_get_batt_capacity(chip, val);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smblib_get_prop_system_temp_level(chg, val);
@@ -1186,6 +1363,8 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		val->intval = get_client_vote(chg->fv_votable,
 				BATT_PROFILE_VOTER);
+		if (chip->protect_fv_uv)
+			val->intval = min(val->intval, chip->protect_fv_uv);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_QNOVO_ENABLE:
 		rc = smblib_get_prop_charge_qnovo_enable(chg, val);
@@ -1399,6 +1578,49 @@ static int smb2_init_batt_psy(struct smb2 *chip)
 
 	return smb2_register_supply(chg, &batt_psy_desc, chg, &chg->batt_psy);
 }
+
+static ssize_t protect_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct smb_charger *chg = power_supply_get_drvdata(to_power_supply(dev));
+	struct smb2 *chip = container_of(chg, struct smb2, chg);
+	bool enabled;
+
+	mutex_lock(&chip->protect_lock);
+	enabled = chip->protect_pending;
+	mutex_unlock(&chip->protect_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", enabled);
+}
+
+static ssize_t protect_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct smb_charger *chg = power_supply_get_drvdata(to_power_supply(dev));
+	struct smb2 *chip = container_of(chg, struct smb2, chg);
+	unsigned int value;
+	bool enabled;
+	int rc;
+
+	rc = kstrtouint(buf, 10, &value);
+	if (rc)
+		return rc;
+	if (value > 1)
+		return -EINVAL;
+	enabled = value;
+
+	/* Save the next boot's setting without changing the active limits. */
+	mutex_lock(&chip->protect_lock);
+	rc = smb2_protect_misc(chip, true, &enabled);
+	if (!rc)
+		chip->protect_pending = enabled;
+	mutex_unlock(&chip->protect_lock);
+
+	if (rc)
+		return rc;
+	return count;
+}
+static DEVICE_ATTR_RW(protect);
 
 /******************************
  * VBUS REGULATOR REGISTRATION *
@@ -1668,6 +1890,66 @@ static int smb2_disable_typec(struct smb_charger *chg)
 	return rc;
 }
 
+static int smb2_init_protect(struct smb2 *chip)
+{
+	struct smb_charger *chg = &chip->chg;
+	struct smb_chg_param *fv = &chg->param.fv;
+	int rc;
+
+	chip->has_protect = IS_ENABLED(CONFIG_BLOCK) &&
+		of_property_read_bool(chg->dev->of_node,
+				      "nubia,charge-protect-storage");
+	if (!chip->has_protect)
+		return 0;
+
+	mutex_init(&chip->protect_lock);
+	rc = smb2_protect_misc(chip, false, &chip->protect_pending);
+	if (rc == -EPROBE_DEFER)
+		return rc;
+	if (rc) {
+		dev_warn(chg->dev, "Cannot read charge protection setting: %d\n",
+			 rc);
+		return 0;
+	}
+	if (!chip->protect_pending)
+		return 0;
+
+	/* Round down to the highest PMIC setting within the voltage ceiling. */
+	chip->protect_fv_uv = fv->min_u +
+		rounddown(NX595J_PROTECT_FV_UV - fv->min_u, fv->step_u);
+	/* 1.35 A leaves margin below 18 W at the board's 12 V input limit. */
+	chg->protect_usb_icl_ua = NX595J_PROTECT_USB_UA;
+	return 0;
+}
+
+static int smb2_apply_protect_limits(struct smb2 *chip)
+{
+	struct smb_charger *chg = &chip->chg;
+	int rc, fv_uv, icl_ua;
+
+	rc = vote(chg->dc_suspend_votable, BATTERY_PROTECT_VOTER, true, 0);
+	if (rc < 0)
+		return rc;
+	rc = vote(chg->fv_votable, BATTERY_PROTECT_VOTER, true,
+		  chip->protect_fv_uv);
+	if (rc < 0)
+		return rc;
+	rc = vote(chg->usb_icl_votable, BATTERY_PROTECT_VOTER, true,
+		  chg->protect_usb_icl_ua);
+	if (rc < 0)
+		return rc;
+
+	/* The main supply cannot program the votes until it is registered. */
+	fv_uv = get_effective_result(chg->fv_votable);
+	rc = smblib_set_charge_param(chg, &chg->param.fv, fv_uv);
+	if (rc < 0)
+		return rc;
+
+	/* Start at 100 mA until source detection supplies an input limit. */
+	icl_ua = min(get_effective_result(chg->usb_icl_votable), MICRO_P1A);
+	return smblib_set_icl_current(chg, icl_ua);
+}
+
 static int smb2_init_hw(struct smb2 *chip)
 {
 	struct smb_charger *chg = &chip->chg;
@@ -1676,6 +1958,18 @@ static int smb2_init_hw(struct smb2 *chip)
 
 	if (chip->dt.no_battery)
 		chg->fake_capacity = 50;
+
+	if (chip->protect_fv_uv) {
+		rc = vote(chg->chg_disable_votable, DEFAULT_VOTER, true, 0);
+		if (rc < 0)
+			return rc;
+
+		/* Bound QC3 via the software pulse limit instead of hardware INOV. */
+		rc = vote(chg->hvdcp_hw_inov_dis_votable, BATTERY_PROTECT_VOTER,
+			  true, 0);
+		if (rc < 0)
+			return rc;
+	}
 
 	if (chg->batt_profile_fcc_ua < 0)
 		smblib_get_charge_param(chg, &chg->param.fcc,
@@ -1731,10 +2025,13 @@ static int smb2_init_hw(struct smb2 *chip)
 
 	smblib_rerun_apsd_if_required(chg);
 
-	/* clear the ICL override if it is set */
-	if (smblib_icl_override(chg, false) < 0) {
-		pr_err("Couldn't disable ICL override rc=%d\n", rc);
-		return rc;
+	/* In protection mode the ICL override will be set below. */
+	if (!chip->protect_fv_uv) {
+		rc = smblib_icl_override(chg, false);
+		if (rc < 0) {
+			pr_err("Couldn't disable ICL override rc=%d\n", rc);
+			return rc;
+		}
 	}
 
 	/* votes must be cast before configuring software control */
@@ -1757,6 +2054,12 @@ static int smb2_init_hw(struct smb2 *chip)
 			true, 0);
 	vote(chg->pd_disallowed_votable_indirect, PD_NOT_SUPPORTED_VOTER,
 			chip->dt.no_pd, 0);
+
+	if (chip->protect_fv_uv) {
+		rc = smb2_apply_protect_limits(chip);
+		if (rc < 0)
+			return rc;
+	}
 	/*
 	 * AICL configuration:
 	 * start from min and AICL ADC disable
@@ -2554,6 +2857,10 @@ static int smb2_probe(struct platform_device *pdev)
 		return rc;
 	}
 
+	rc = smb2_init_protect(chip);
+	if (rc < 0)
+		return rc;
+
 	rc = smblib_init(chg);
 	if (rc < 0) {
 		pr_err("Smblib_init failed rc=%d\n", rc);
@@ -2683,6 +2990,12 @@ static int smb2_probe(struct platform_device *pdev)
 		goto remove_groups;
 	}
 	batt_charge_type = val.intval;
+
+	if (chip->has_protect) {
+		rc = device_create_file(&chg->batt_psy->dev, &dev_attr_protect);
+		if (rc < 0)
+			goto remove_groups;
+	}
 
 	device_init_wakeup(chg->dev, true);
 

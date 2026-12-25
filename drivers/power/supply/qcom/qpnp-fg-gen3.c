@@ -15,6 +15,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/qpnp/qpnp-revid.h>
 #include <linux/qpnp/qpnp-misc.h>
+#include "battery.h"
 #include "fg-core.h"
 #include "fg-reg.h"
 
@@ -1245,6 +1246,14 @@ out:
 	return rc;
 }
 
+static int fg_protect_voltage_uv(void)
+{
+	if (!of_machine_is_compatible("nubia,nx595j"))
+		return 0;
+
+	return get_client_vote(find_votable("FV"), BATTERY_PROTECT_VOTER);
+}
+
 static void fg_cap_learning_update(struct fg_dev *fg)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
@@ -1252,6 +1261,7 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 	unsigned int batt_soc, batt_soc_msb, cc_soc_sw;
 	bool input_present = is_input_present(fg);
 	bool prime_cc = false;
+	bool protected = fg_protect_voltage_uv() > 0;
 
 	mutex_lock(&chip->cl.lock);
 
@@ -1262,6 +1272,12 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 		chip->cl.active = false;
 		chip->cl.init_cc_uah = 0;
 		goto out;
+	}
+
+	/* A charge ending at the lower float voltage cannot teach full capacity. */
+	if (protected && chip->cl.active) {
+		chip->cl.active = false;
+		chip->cl.init_cc_uah = 0;
 	}
 
 	if (fg->charge_status == fg->prev_charge_status)
@@ -1279,7 +1295,8 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 
 	/* Initialize the starting point of learning capacity */
 	if (!chip->cl.active) {
-		if (fg->charge_status == POWER_SUPPLY_STATUS_CHARGING) {
+		if (!protected &&
+		    fg->charge_status == POWER_SUPPLY_STATUS_CHARGING) {
 			rc = fg_cap_learning_begin(fg, batt_soc);
 			chip->cl.active = (rc == 0);
 		} else {
@@ -1333,7 +1350,7 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 	 */
 
 	if (prime_cc) {
-		if (fg->charge_done)
+		if (fg->charge_done && !protected)
 			cc_soc_sw = CC_SOC_30BIT;
 		else
 			cc_soc_sw = div_u64((uint64_t)batt_soc *
@@ -1452,14 +1469,10 @@ static int fg_adjust_ki_coeff_full_soc(struct fg_dev *fg, int batt_temp)
 	return 0;
 }
 
-static int fg_set_recharge_voltage(struct fg_dev *fg, int voltage_mv)
+static int fg_program_recharge_voltage(struct fg_dev *fg, int voltage_mv)
 {
-	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	u8 buf;
 	int rc;
-
-	if (chip->dt.auto_recharge_soc)
-		return 0;
 
 	/* This configuration is available only for pmicobalt v2.0 and above */
 	if (fg->wa_flags & PMI8998_V1_REV_WA)
@@ -1484,6 +1497,16 @@ static int fg_set_recharge_voltage(struct fg_dev *fg, int voltage_mv)
 
 	fg->last_recharge_volt_mv = voltage_mv;
 	return 0;
+}
+
+static int fg_set_recharge_voltage(struct fg_dev *fg, int voltage_mv)
+{
+	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
+
+	if (chip->dt.auto_recharge_soc)
+		return 0;
+
+	return fg_program_recharge_voltage(fg, voltage_mv);
 }
 
 static int fg_configure_full_soc(struct fg_dev *fg, int bsoc)
@@ -1537,6 +1560,11 @@ static int fg_charge_full_update(struct fg_dev *fg)
 	}
 
 	fg->health = prop.intval;
+
+	/* Protected termination must not establish a new gauge full SOC. */
+	if (fg_protect_voltage_uv() > 0)
+		goto out;
+
 	recharge_soc = chip->dt.recharge_soc_thr;
 	recharge_soc = DIV_ROUND_CLOSEST(recharge_soc * FULL_SOC_RAW,
 				FULL_CAPACITY);
@@ -1788,6 +1816,8 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 		return rc;
 	}
 	fg->health = prop.intval;
+	if (fg_protect_voltage_uv() > 0)
+		return 0;
 
 	recharge_soc = chip->dt.recharge_soc_thr;
 	recharge_soc_status = fg->recharge_soc_adjusted;
@@ -1851,13 +1881,63 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 	return 0;
 }
 
+#define NX595J_RECHARGE_HYSTERESIS_UV	60000
+
+static int fg_adjust_nx595j_recharge_voltage(struct fg_dev *fg, int recharge_mv)
+{
+	struct fg_sram_param *threshold = &fg->sp[FG_SRAM_RECHARGE_VBATT_THR];
+	struct votable *fv = find_votable("FV");
+	int protect_uv, float_uv, rc = 0;
+	u8 saved, encoded;
+
+	if (!fv || !READ_ONCE(fg->soc_reporting_ready) || recharge_mv <= 0 ||
+	    (fg->wa_flags & PMI8998_V1_REV_WA))
+		return 0;
+
+	mutex_lock(&fg->charge_full_lock);
+	lock_votable(fv);
+	protect_uv = get_client_vote_locked(fv, BATTERY_PROTECT_VOTER);
+	float_uv = min(protect_uv, get_effective_result_locked(fv));
+	unlock_votable(fv);
+
+	if (float_uv > NX595J_RECHARGE_HYSTERESIS_UV)
+		recharge_mv = min(recharge_mv,
+			(float_uv - NX595J_RECHARGE_HYSTERESIS_UV) / 1000);
+	if (recharge_mv == fg->last_recharge_volt_mv)
+		goto unlock;
+
+	if (protect_uv <= 0) {
+		/* Restore the board default if SRAM still has a different value. */
+		fg_encode(fg->sp, FG_SRAM_RECHARGE_VBATT_THR, recharge_mv,
+			  &encoded);
+		rc = fg_sram_read(fg, threshold->addr_word, threshold->addr_byte,
+				  &saved, sizeof(saved), FG_IMA_DEFAULT);
+		if (rc < 0)
+			goto unlock;
+		if (saved == encoded) {
+			fg->last_recharge_volt_mv = recharge_mv;
+			goto unlock;
+		}
+	}
+
+	rc = fg_program_recharge_voltage(fg, recharge_mv);
+unlock:
+	mutex_unlock(&fg->charge_full_lock);
+	return rc;
+}
+
 static int fg_adjust_recharge_voltage(struct fg_dev *fg)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	int rc, recharge_volt_mv;
 
-	if (chip->dt.auto_recharge_soc)
+	if (chip->dt.auto_recharge_soc) {
+		/* The NX595J charger selects the gauge's VBAT comparator. */
+		if (of_machine_is_compatible("nubia,nx595j"))
+			return fg_adjust_nx595j_recharge_voltage(fg,
+					chip->dt.recharge_volt_thr_mv);
 		return 0;
+	}
 
 	fg_dbg(fg, FG_STATUS, "health: %d chg_status: %d chg_done: %d\n",
 		fg->health, fg->charge_status, fg->charge_done);
@@ -3765,9 +3845,15 @@ static int fg_psy_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_DEBUG_BATTERY:
 		pval->intval = is_debug_batt_id(fg);
 		break;
-	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE: {
+		int protect_uv = fg_protect_voltage_uv();
+
+		/* Report the protected full point without changing FG calibration. */
 		rc = fg_get_sram_prop(fg, FG_SRAM_VBATT_FULL, &pval->intval);
+		if (!rc && protect_uv > 0)
+			pval->intval = min(pval->intval, protect_uv);
 		break;
+	}
 	case POWER_SUPPLY_PROP_CC_STEP:
 		if ((chip->ttf.cc_step.sel >= 0) &&
 				(chip->ttf.cc_step.sel < MAX_CC_STEPS)) {

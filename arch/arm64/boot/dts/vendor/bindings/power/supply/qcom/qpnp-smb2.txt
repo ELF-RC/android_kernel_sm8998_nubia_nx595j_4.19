@@ -26,6 +26,11 @@ Charger specific properties:
   Value type: phandle
   Definition: Should specify the phandle of PMI's revid module. This is used to
 		identify the PMI subtype.
+- nubia,charge-protect-storage
+  Usage:      optional, NX595J only
+  Value type: phandle
+  Definition: Internal UFS controller containing the misc partition used by
+		the persistent battery charge protection setting.
 
 - qcom,batteryless-platform
   Usage:      optional

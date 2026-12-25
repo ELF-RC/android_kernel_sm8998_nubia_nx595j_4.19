@@ -478,6 +478,7 @@ static int smblib_set_adapter_allowance(struct smb_charger *chg,
 #define MICRO_5V	5000000
 #define MICRO_9V	9000000
 #define MICRO_12V	12000000
+#define HVDCP3_STEP_UV	200000
 static int smblib_set_usb_pd_allowed_voltage(struct smb_charger *chg,
 					int min_allowed_uv, int max_allowed_uv)
 {
@@ -978,6 +979,9 @@ int smblib_set_icl_current(struct smb_charger *chg, int icl_ua)
 	int rc = 0;
 	bool override;
 
+	if (chg->protect_usb_icl_ua)
+		icl_ua = min(icl_ua, chg->protect_usb_icl_ua);
+
 	/* suspend and return if 25mA or less is requested */
 	if (icl_ua <= USBIN_25MA)
 		return smblib_set_usb_suspend(chg, true);
@@ -988,6 +992,8 @@ int smblib_set_icl_current(struct smb_charger *chg, int icl_ua)
 	/* configure current */
 	if (chg->typec_mode == POWER_SUPPLY_TYPEC_SOURCE_DEFAULT
 		&& (chg->real_charger_type == POWER_SUPPLY_TYPE_USB)) {
+		if (chg->protect_usb_icl_ua)
+			icl_ua = min(icl_ua, USBIN_900MA);
 		rc = set_sdp_current(chg, icl_ua);
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't set SDP ICL rc=%d\n", rc);
@@ -1024,6 +1030,9 @@ override_suspend_config:
 	/* enforce override */
 	rc = smblib_masked_write(chg, USBIN_ICL_OPTIONS_REG,
 		USBIN_MODE_CHG_BIT, override ? USBIN_MODE_CHG_BIT : 0);
+
+	if (rc < 0)
+		goto enable_icl_changed_interrupt;
 
 	rc = smblib_icl_override(chg, override);
 	if (rc < 0) {
@@ -2306,8 +2315,29 @@ static int smblib_dp_dm_locked(struct smb_charger *chg, int val)
 	int target_icl_ua, rc = 0;
 	union power_supply_propval pval;
 
+	/* Keep the protected QC3 pulse count relative to a 5 V starting point. */
+	if (chg->protect_usb_icl_ua &&
+	    (val == POWER_SUPPLY_DP_DM_FORCE_9V ||
+	     val == POWER_SUPPLY_DP_DM_FORCE_12V) &&
+	    chg->real_charger_type != POWER_SUPPLY_TYPE_USB_HVDCP)
+		return -EINVAL;
+
 	switch (val) {
 	case POWER_SUPPLY_DP_DM_DP_PULSE:
+		if (chg->protect_usb_icl_ua) {
+			if (chg->real_charger_type != POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
+			    chg->pulse_cnt >=
+				(MICRO_12V - MICRO_5V) / HVDCP3_STEP_UV)
+				return -ERANGE;
+
+			/* The source may already be elevated after a warm boot. */
+			rc = smblib_get_prop_usb_voltage_now(chg, &pval);
+			if (rc < 0)
+				return rc;
+			if (pval.intval > MICRO_12V - HVDCP3_STEP_UV)
+				return -ERANGE;
+		}
+
 		rc = smblib_dp_pulse(chg);
 		if (!rc)
 			chg->pulse_cnt++;
@@ -2315,6 +2345,9 @@ static int smblib_dp_dm_locked(struct smb_charger *chg, int val)
 				rc, chg->pulse_cnt);
 		break;
 	case POWER_SUPPLY_DP_DM_DM_PULSE:
+		if (chg->protect_usb_icl_ua &&
+		    chg->real_charger_type != POWER_SUPPLY_TYPE_USB_HVDCP_3)
+			return -EINVAL;
 		rc = smblib_dm_pulse(chg);
 		if (!rc && chg->pulse_cnt)
 			chg->pulse_cnt--;
@@ -2761,7 +2794,6 @@ int smblib_get_prop_input_current_settled(struct smb_charger *chg,
 	return smblib_get_charge_param(chg, &chg->param.icl_stat, &val->intval);
 }
 
-#define HVDCP3_STEP_UV	200000
 int smblib_get_prop_input_voltage_settled(struct smb_charger *chg,
 						union power_supply_propval *val)
 {

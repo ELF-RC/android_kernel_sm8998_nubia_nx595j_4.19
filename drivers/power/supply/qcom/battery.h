@@ -6,6 +6,8 @@
 #ifndef __BATTERY_H
 #define __BATTERY_H
 
+#define BATTERY_PROTECT_VOTER	"BATTERY_PROTECT_VOTER"
+
 struct charger_param {
 	u32 fcc_step_delay_ms;
 	u32 fcc_step_size_ua;

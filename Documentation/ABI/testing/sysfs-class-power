@@ -588,3 +588,14 @@ Description:
 		Valid values:
 		- 1: enabled
 		- 0: disabled
+
+What:		/sys/class/power_supply/battery/protect
+Date:		December 2026
+KernelVersion:	4.19
+Description:
+		NX595J battery protection setting for the next boot. Write 0
+		(default) to use normal charging or 1 to limit the charge and
+		displayed full point to at most 4190000 microvolts and the
+		charging input to 18 watts. The setting survives reboots.
+		Reading reports the saved value; writes take effect after reboot.
+		Access: Read; Write (root)
