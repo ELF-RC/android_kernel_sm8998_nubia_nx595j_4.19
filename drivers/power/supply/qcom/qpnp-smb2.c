@@ -29,7 +29,6 @@
 #define NX595J_PROTECT_FV_UV	4190000
 #define NX595J_PROTECT_USB_UA	1350000
 #define NX595J_PROTECT_OFFSET	(SZ_8K + SZ_4K)
-#define NX595J_PROTECT_TERM_WINDOW_UV	30000
 
 static struct smb_params v1_params = {
 	.fcc			= {
@@ -1248,56 +1247,6 @@ static enum power_supply_property smb2_batt_props[] = {
 	POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE,
 };
 
-static int smb2_get_batt_capacity(struct smb2 *chip,
-				 union power_supply_propval *val)
-{
-	struct smb_charger *chg = &chip->chg;
-	union power_supply_propval prop;
-	int rc, full_uv, span_uv, batt_uv, progress_uv, soc;
-
-	rc = smblib_get_prop_batt_capacity(chg, val);
-	if (rc || !chip->protect_fv_uv || chg->fake_capacity >= 0 ||
-	    val->intval <= 0)
-		return rc;
-
-	full_uv = chip->protect_fv_uv;
-	span_uv = get_client_vote(chg->fv_votable, BATT_PROFILE_VOTER) - full_uv;
-	if (span_uv <= 0)
-		return 0;
-
-	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_SOC_REPORTING_READY,
-				     &prop) || !prop.intval ||
-	    smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop))
-		return 0;
-	batt_uv = prop.intval;
-
-	if (!smblib_get_prop_usb_online(chg, &prop)) {
-		if (!prop.intval) {
-			/* Avoid reporting a drop in charge from load-induced sag. */
-			if (!smblib_get_prop_from_bms(chg,
-					POWER_SUPPLY_PROP_VOLTAGE_OCV, &prop))
-				batt_uv = max(batt_uv, prop.intval);
-		} else if (batt_uv >= full_uv - NX595J_PROTECT_TERM_WINDOW_UV &&
-			   get_effective_result(chg->fv_votable) == full_uv &&
-			   !smblib_get_prop_batt_charge_done(chg, &prop) &&
-			   prop.intval && !smblib_get_prop_batt_health(chg, &prop) &&
-			   prop.intval == POWER_SUPPLY_HEALTH_GOOD) {
-			/* Allow for ADC offset when the PMIC confirms termination. */
-			batt_uv = full_uv;
-		}
-	}
-	if (batt_uv >= full_uv) {
-		val->intval = 100;
-		return 0;
-	}
-
-	/* Keep the gauge scale below the upper window and blend into 100%. */
-	soc = min(val->intval, 99);
-	progress_uv = max(batt_uv - (full_uv - span_uv), 0);
-	val->intval = soc + (100 - soc) * progress_uv / span_uv;
-	return 0;
-}
-
 static int smb2_batt_get_prop(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
@@ -1330,7 +1279,7 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_batt_charge_type(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		rc = smb2_get_batt_capacity(chip, val);
+		rc = smblib_get_prop_batt_capacity(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smblib_get_prop_system_temp_level(chg, val);

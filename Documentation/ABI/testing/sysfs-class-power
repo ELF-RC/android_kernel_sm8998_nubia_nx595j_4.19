@@ -598,4 +598,9 @@ Description:
 		displayed full point to at most 4190000 microvolts and the
 		charging input to 18 watts. The setting survives reboots.
 		Reading reports the saved value; writes take effect after reboot.
+		With protection active, battery/voltage_max and the BMS
+		voltage_max_design and constant_charge_voltage properties report
+		the protected limit. battery/capacity and bms/capacity use the
+		same protected scale. voltage_now and the raw BMS readings
+		are unchanged.
 		Access: Read; Write (root)

@@ -231,8 +231,11 @@ struct fg_gen3_chip {
 	enum slope_limit_status	slope_limit_sts;
 	char			batt_profile[PROFILE_LEN];
 	int			design_cap_uah;
+	int			protected_last_ocv_uv;
+	int			protected_full_ocv_uv;
 	int			esr_timer_charging_default[NUM_ESR_TIMERS];
 	int			ki_coeff_full_soc;
+	bool			protected_full_recorded;
 	bool			ki_coeff_dischg_en;
 	bool			esr_fcc_ctrl_en;
 	bool			esr_flt_cold_temp_en;
@@ -709,7 +712,38 @@ static bool is_debug_batt_id(struct fg_dev *fg)
 #define DEBUG_BATT_SOC	67
 #define BATT_MISS_SOC	50
 #define EMPTY_SOC	0
-static int fg_get_prop_capacity(struct fg_dev *fg, int *val)
+#define NX595J_RECHARGE_HYSTERESIS_UV	60000
+
+static void fg_map_protected_capacity(struct fg_gen3_chip *chip, int protect_uv,
+				      int *soc)
+{
+	struct fg_dev *fg = &chip->fg;
+	int profile_uv = fg->bp.float_volt_uv;
+	int ocv_uv = 0;
+	int start_uv, full_ocv_uv, span_uv, progress_uv;
+
+	if (*soc <= 0 || profile_uv <= protect_uv)
+		return;
+
+	/* Use the same relaxed-voltage estimate on and off the charger. */
+	mutex_lock(&fg->charge_full_lock);
+	if (!fg_get_sram_prop(fg, FG_SRAM_OCV, &ocv_uv) && ocv_uv > 0)
+		chip->protected_last_ocv_uv = ocv_uv;
+	else
+		ocv_uv = chip->protected_last_ocv_uv;
+	full_ocv_uv = chip->protected_full_ocv_uv ?: protect_uv;
+	mutex_unlock(&fg->charge_full_lock);
+
+	start_uv = protect_uv - (profile_uv - protect_uv);
+	span_uv = full_ocv_uv - start_uv;
+	if (span_uv <= 0 || ocv_uv <= start_uv)
+		return;
+
+	progress_uv = min(ocv_uv - start_uv, span_uv);
+	*soc += DIV_ROUND_CLOSEST((FULL_CAPACITY - *soc) * progress_uv, span_uv);
+}
+
+static int fg_get_prop_capacity(struct fg_dev *fg, int *val, int protect_uv)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	int rc, msoc;
@@ -747,6 +781,9 @@ static int fg_get_prop_capacity(struct fg_dev *fg, int *val)
 		*val = fg->maint_soc;
 	else
 		*val = msoc;
+
+	if (protect_uv > 0)
+		fg_map_protected_capacity(chip, protect_uv, val);
 	return 0;
 }
 
@@ -1381,7 +1418,7 @@ static int fg_adjust_ki_coeff_dischg(struct fg_dev *fg)
 	if (!chip->ki_coeff_dischg_en)
 		return 0;
 
-	rc = fg_get_prop_capacity(fg, &msoc);
+	rc = fg_get_prop_capacity(fg, &msoc, 0);
 	if (rc < 0) {
 		pr_err("Error in getting capacity, rc=%d\n", rc);
 		return rc;
@@ -1537,11 +1574,41 @@ static int fg_configure_full_soc(struct fg_dev *fg, int bsoc)
 }
 
 #define AUTO_RECHG_VOLT_LOW_LIMIT_MV	3700
+
+static void fg_record_protected_full(struct fg_gen3_chip *chip, int protect_uv)
+{
+	struct fg_dev *fg = &chip->fg;
+	int ocv_uv = 0;
+
+	if (!fg->charge_done) {
+		chip->protected_full_recorded = false;
+		return;
+	}
+
+	if (chip->protected_full_recorded || fg->battery_missing ||
+	    !fg->soc_reporting_ready || fg->health != POWER_SUPPLY_HEALTH_GOOD ||
+	    get_effective_result(find_votable("FV")) != protect_uv ||
+	    !is_input_present(fg))
+		return;
+
+	if (fg_get_sram_prop(fg, FG_SRAM_OCV, &ocv_uv) < 0 ||
+	    ocv_uv < protect_uv - NX595J_RECHARGE_HYSTERESIS_UV)
+		return;
+
+	/* Capture the relaxed 100% point once at normal charge termination. */
+	chip->protected_full_ocv_uv = min(ocv_uv, protect_uv);
+	chip->protected_last_ocv_uv = ocv_uv;
+	chip->protected_full_recorded = true;
+	power_supply_changed(fg->batt_psy);
+	if (fg->fg_psy)
+		power_supply_changed(fg->fg_psy);
+}
+
 static int fg_charge_full_update(struct fg_dev *fg)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	union power_supply_propval prop = {0, };
-	int rc, msoc, bsoc, recharge_soc, msoc_raw;
+	int rc, msoc, bsoc, recharge_soc, msoc_raw, protect_uv;
 
 	if (!chip->dt.hold_soc_while_full)
 		return 0;
@@ -1561,9 +1628,12 @@ static int fg_charge_full_update(struct fg_dev *fg)
 
 	fg->health = prop.intval;
 
-	/* Protected termination must not establish a new gauge full SOC. */
-	if (fg_protect_voltage_uv() > 0)
+	/* Protected termination adjusts the displayed level only. */
+	protect_uv = fg_protect_voltage_uv();
+	if (protect_uv > 0) {
+		fg_record_protected_full(chip, protect_uv);
 		goto out;
+	}
 
 	recharge_soc = chip->dt.recharge_soc_thr;
 	recharge_soc = DIV_ROUND_CLOSEST(recharge_soc * FULL_SOC_RAW,
@@ -1880,8 +1950,6 @@ static int fg_adjust_recharge_soc(struct fg_dev *fg)
 	fg_dbg(fg, FG_STATUS, "resume soc set to %d\n", new_recharge_soc);
 	return 0;
 }
-
-#define NX595J_RECHARGE_HYSTERESIS_UV	60000
 
 static int fg_adjust_nx595j_recharge_voltage(struct fg_dev *fg, int recharge_mv)
 {
@@ -3191,6 +3259,8 @@ ATTRIBUTE_GROUPS(fg);
 static int fg_get_time_to_full_locked(struct fg_dev *fg, int *val)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
+	int float_uv = fg->bp.float_volt_uv;
+	int protect_uv;
 	int rc, ibatt_avg, vbatt_avg, rbatt, msoc, full_soc, act_cap_mah,
 		i_cc2cv = 0, soc_cc2cv, tau, divisor, iterm, ttf_mode,
 		i, soc_per_step, msoc_this_step, msoc_next_step,
@@ -3201,7 +3271,7 @@ static int fg_get_time_to_full_locked(struct fg_dev *fg, int *val)
 	if (!fg->soc_reporting_ready)
 		return -ENODATA;
 
-	if (fg->bp.float_volt_uv <= 0) {
+	if (float_uv <= 0) {
 		pr_err("battery profile is not loaded\n");
 		return -ENODATA;
 	}
@@ -3211,7 +3281,10 @@ static int fg_get_time_to_full_locked(struct fg_dev *fg, int *val)
 		return -ENODATA;
 	}
 
-	rc = fg_get_prop_capacity(fg, &msoc);
+	protect_uv = fg_protect_voltage_uv();
+	if (protect_uv > 0)
+		float_uv = min(float_uv, protect_uv);
+	rc = fg_get_prop_capacity(fg, &msoc, protect_uv);
 	if (rc < 0) {
 		pr_err("failed to get msoc rc=%d\n", rc);
 		return rc;
@@ -3295,13 +3368,13 @@ static int fg_get_time_to_full_locked(struct fg_dev *fg, int *val)
 	switch (chip->ttf.mode) {
 	case FG_TTF_MODE_NORMAL:
 		i_cc2cv = ibatt_avg * vbatt_avg /
-			max(MILLI_UNIT, fg->bp.float_volt_uv / MILLI_UNIT);
+			max(MILLI_UNIT, float_uv / MILLI_UNIT);
 		break;
 	case FG_TTF_MODE_QNOVO:
 		i_cc2cv = min(
 			chip->ttf.cc_step.arr[MAX_CC_STEPS - 1] / MILLI_UNIT,
 			ibatt_avg * vbatt_avg /
-			max(MILLI_UNIT, fg->bp.float_volt_uv / MILLI_UNIT));
+			max(MILLI_UNIT, float_uv / MILLI_UNIT));
 		break;
 	default:
 		pr_err("TTF mode %d is not supported\n", chip->ttf.mode);
@@ -3449,7 +3522,7 @@ static int fg_get_time_to_empty(struct fg_dev *fg, int *val)
 	if (ibatt_avg < 100)
 		ibatt_avg = 100;
 
-	rc = fg_get_prop_capacity(fg, &msoc);
+	rc = fg_get_prop_capacity(fg, &msoc, 0);
 	if (rc < 0) {
 		pr_err("Error in getting capacity, rc=%d\n", rc);
 		return rc;
@@ -3733,11 +3806,13 @@ static int fg_psy_get_property(struct power_supply *psy,
 {
 	struct fg_gen3_chip *chip = power_supply_get_drvdata(psy);
 	struct fg_dev *fg = &chip->fg;
+	int protect_uv;
 	int rc = 0;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CAPACITY:
-		rc = fg_get_prop_capacity(fg, &pval->intval);
+		rc = fg_get_prop_capacity(fg, &pval->intval,
+					  fg_protect_voltage_uv());
 		break;
 	case POWER_SUPPLY_PROP_REAL_CAPACITY:
 		rc = fg_get_prop_real_capacity(fg, &pval->intval);
@@ -3805,7 +3880,18 @@ static int fg_psy_get_property(struct power_supply *psy,
 		pval->strval = fg_get_battery_type(fg);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
-		pval->intval = fg->bp.float_volt_uv;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		protect_uv = fg_protect_voltage_uv();
+		if (protect_uv > 0) {
+			/* Report the active limit without changing the profile. */
+			pval->intval = protect_uv;
+			if (fg->bp.float_volt_uv > 0)
+				pval->intval = min(protect_uv, fg->bp.float_volt_uv);
+		} else if (psp == POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN) {
+			pval->intval = fg->bp.float_volt_uv;
+		} else {
+			rc = fg_get_sram_prop(fg, FG_SRAM_VBATT_FULL, &pval->intval);
+		}
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		pval->intval = fg_get_cycle_count(fg);
@@ -3845,15 +3931,6 @@ static int fg_psy_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_DEBUG_BATTERY:
 		pval->intval = is_debug_batt_id(fg);
 		break;
-	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE: {
-		int protect_uv = fg_protect_voltage_uv();
-
-		/* Report the protected full point without changing FG calibration. */
-		rc = fg_get_sram_prop(fg, FG_SRAM_VBATT_FULL, &pval->intval);
-		if (!rc && protect_uv > 0)
-			pval->intval = min(pval->intval, protect_uv);
-		break;
-	}
 	case POWER_SUPPLY_PROP_CC_STEP:
 		if ((chip->ttf.cc_step.sel >= 0) &&
 				(chip->ttf.cc_step.sel < MAX_CC_STEPS)) {
@@ -4619,6 +4696,13 @@ static irqreturn_t fg_batt_missing_irq_handler(int irq, void *data)
 		fg->profile_load_status = PROFILE_NOT_LOADED;
 		fg->soc_reporting_ready = false;
 		fg->batt_id_ohms = -EINVAL;
+		if (fg_protect_voltage_uv() > 0) {
+			mutex_lock(&fg->charge_full_lock);
+			chip->protected_last_ocv_uv = 0;
+			chip->protected_full_ocv_uv = 0;
+			chip->protected_full_recorded = false;
+			mutex_unlock(&fg->charge_full_lock);
+		}
 		cancel_delayed_work_sync(&chip->pl_enable_work);
 		vote(chip->pl_disable_votable, ESR_FCC_VOTER, true, 0);
 		return IRQ_HANDLED;
@@ -5683,7 +5767,7 @@ static int fg_gen3_probe(struct platform_device *pdev)
 
 	rc = fg_get_battery_voltage(fg, &volt_uv);
 	if (!rc)
-		rc = fg_get_prop_capacity(fg, &msoc);
+		rc = fg_get_prop_capacity(fg, &msoc, 0);
 
 	if (!rc)
 		rc = fg_get_battery_temp(fg, &batt_temp);
