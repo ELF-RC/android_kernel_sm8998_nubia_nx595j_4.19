@@ -19,6 +19,7 @@
 	qcom,usb-icl-ua = <2000000>;
 	nubia,direct-charger = <&nx595j_wp502x>;
 	nubia,charge-protect-storage = <&ufs1>;
+	nubia,charge-full-gauge = <&pmi8998_fg>;
 };
 
 /* Factory NX595J kernels use WP502x instead of this reference-board slave. */
@@ -108,6 +109,12 @@
 &pmi8998_fg {
 	qcom,battery-data = <&nx595j_batterydata>;
 	qcom,fg-force-load-profile;
+	nubia,charge-full-storage = <&ufs1>;
+	qcom,cl-start-capacity = <70>;
+	qcom,cl-max-increment = <30>;
+	qcom,cl-max-decrement = <50>;
+	qcom,cl-min-limit = <500>;
+	qcom,cl-max-limit = <500>;
 	qcom,fg-recharge-soc-thr = <99>;
 	qcom,fg-recharge-voltage = <4340>;
 	qcom,battery-thermal-coefficients = [bd 50 ff];

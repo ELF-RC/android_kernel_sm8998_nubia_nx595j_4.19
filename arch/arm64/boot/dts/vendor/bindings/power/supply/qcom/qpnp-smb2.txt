@@ -31,6 +31,10 @@ Charger specific properties:
   Value type: phandle
   Definition: Internal UFS controller containing the misc partition used by
 		the persistent battery charge protection setting.
+- nubia,charge-full-gauge
+  Usage:      optional, NX595J only
+  Value type: phandle
+  Definition: Fuel gauge to which SMB2 forwards battery design capacity writes.
 
 - qcom,batteryless-platform
   Usage:      optional

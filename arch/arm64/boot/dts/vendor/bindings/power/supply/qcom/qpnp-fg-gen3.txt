@@ -28,6 +28,11 @@ First Level Node - FG Gen3 device
 	Value type: <phandle>
 	Definition: Should specify the phandle of PMIC revid module. This is
 		    used to identify the PMIC subtype.
+- nubia,charge-full-storage
+	Usage:      optional, NX595J only
+	Value type: phandle
+	Definition: Internal UFS controller containing the misc partition used
+		    to store the reported battery design capacity.
 
 - io-channels
 - io-channel-names

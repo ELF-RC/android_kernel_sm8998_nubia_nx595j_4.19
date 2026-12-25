@@ -604,3 +604,29 @@ Description:
 		same protected scale. voltage_now and the raw BMS readings
 		are unchanged.
 		Access: Read; Write (root)
+
+What:		/sys/class/power_supply/battery/charge_full_design
+What:		/sys/class/power_supply/bms/charge_full_design
+Date:		December 2026
+KernelVersion:	4.19
+Description:
+		Shared NX595J design capacity in microampere-hours. Both
+		paths accept multiples of 1000 from 100000 to 32767000 and
+		default to 3200000. A successful write is visible immediately
+		on both paths and survives reboot independently of userdata.
+		A write does not change the gauge profile or learned capacity.
+		Access: Read; Write (root)
+
+What:		/sys/class/power_supply/battery/charge_full
+What:		/sys/class/power_supply/bms/charge_full
+Date:		December 2026
+KernelVersion:	4.19
+Description:
+		Learned full-charge capacity in microampere-hours on NX595J.
+		The gauge can learn from a charge started at up to 70% raw
+		SOC that gains at least 15 percentage points before
+		termination or unplugging, including with protect enabled.
+		Only valid measurements at normal battery temperatures are
+		used. Each sample can raise the estimate by up to 3% or
+		lower it by up to 5%.
+		Access: Read

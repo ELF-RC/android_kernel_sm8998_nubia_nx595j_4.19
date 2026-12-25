@@ -17,6 +17,7 @@
 #include <linux/qpnp/qpnp-misc.h>
 #include "battery.h"
 #include "fg-core.h"
+#include "nx595j-battery-settings.h"
 #include "fg-reg.h"
 
 #define FG_GEN3_DEV_NAME	"qcom,fg-gen3"
@@ -223,6 +224,7 @@ struct fg_gen3_chip {
 	struct iio_channel	*die_temp_chan;
 	struct votable		*pl_disable_votable;
 	struct mutex		qnovo_esr_ctrl_lock;
+	struct mutex		design_capacity_lock;
 	struct fg_cyc_ctr_data	cyc_ctr;
 	struct fg_cap_learning	cl;
 	struct fg_ttf		ttf;
@@ -231,6 +233,9 @@ struct fg_gen3_chip {
 	enum slope_limit_status	slope_limit_sts;
 	char			batt_profile[PROFILE_LEN];
 	int			design_cap_uah;
+	int			saved_design_mah;
+	u32			learning_start_soc;
+	int			learning_start_cc;
 	int			protected_last_ocv_uv;
 	int			protected_full_ocv_uv;
 	int			esr_timer_charging_default[NUM_ESR_TIMERS];
@@ -544,8 +549,8 @@ static int fg_get_charge_counter_shadow(struct fg_dev *fg, int *val)
 		return rc;
 	}
 
-	*val = div_u64((uint64_t)batt_soc * chip->cl.learned_cc_uah,
-							BATT_SOC_32BIT);
+	*val = div_u64((u64)batt_soc * READ_ONCE(chip->cl.learned_cc_uah),
+		       BATT_SOC_32BIT);
 	return 0;
 }
 
@@ -561,7 +566,8 @@ static int fg_get_charge_counter(struct fg_dev *fg, int *val)
 		return rc;
 	}
 
-	*val = div_s64((int64_t)cc_soc * chip->cl.learned_cc_uah, CC_SOC_30BIT);
+	*val = div_s64((s64)cc_soc * READ_ONCE(chip->cl.learned_cc_uah),
+		       CC_SOC_30BIT);
 	return 0;
 }
 
@@ -1033,19 +1039,65 @@ static int fg_prime_cc_soc_sw(struct fg_dev *fg, unsigned int cc_soc_sw)
 	return rc;
 }
 
-static int fg_save_learned_cap_to_sram(struct fg_dev *fg)
+static int fg_init_design_capacity(struct fg_gen3_chip *chip)
 {
-	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
-	int16_t cc_mah;
+	struct device *dev = chip->fg.dev;
+	int capacity_mah, rc;
+
+	if (!IS_REACHABLE(CONFIG_NX595J_BATTERY_SETTINGS) ||
+	    !of_property_read_bool(dev->of_node, "nubia,charge-full-storage"))
+		return 0;
+
+	rc = nx595j_battery_setting_read(dev, NX595J_CHARGE_FULL_DESIGN,
+					&capacity_mah);
+	if (rc == -EPROBE_DEFER)
+		return rc;
+	if (rc) {
+		dev_warn(dev, "Cannot read battery design capacity: %d\n", rc);
+		capacity_mah = NX595J_DEFAULT_DESIGN_CAPACITY_MAH;
+	}
+
+	mutex_init(&chip->design_capacity_lock);
+	chip->saved_design_mah = capacity_mah;
+	return 0;
+}
+
+static int fg_set_design_capacity(struct fg_gen3_chip *chip, int capacity_uah)
+{
+	int rc, capacity_mah;
+
+	if (!READ_ONCE(chip->saved_design_mah))
+		return -EOPNOTSUPP;
+	if (capacity_uah <= 0 || capacity_uah % 1000)
+		return -EINVAL;
+	capacity_mah = capacity_uah / 1000;
+
+	mutex_lock(&chip->design_capacity_lock);
+	rc = nx595j_battery_setting_write(chip->fg.dev, NX595J_CHARGE_FULL_DESIGN,
+					 capacity_mah);
+	if (!rc)
+		WRITE_ONCE(chip->saved_design_mah, capacity_mah);
+	mutex_unlock(&chip->design_capacity_lock);
+
+	if (!rc)
+		power_supply_changed(chip->fg.fg_psy);
+	return rc;
+}
+
+static int fg_save_learned_cap_to_sram(struct fg_dev *fg, s64 capacity_uah)
+{
+	s64 cc_mah = div_s64(capacity_uah, 1000);
+	__le16 encoded;
 	int rc;
 
-	if (fg->battery_missing || !chip->cl.learned_cc_uah)
+	if (fg->battery_missing)
 		return -EPERM;
-
-	cc_mah = div64_s64(chip->cl.learned_cc_uah, 1000);
+	if (cc_mah <= 0 || cc_mah > S16_MAX)
+		return -ERANGE;
+	encoded = cpu_to_le16(cc_mah);
 	/* Write to a backup register to use across reboot */
 	rc = fg_sram_write(fg, fg->sp[FG_SRAM_ACT_BATT_CAP].addr_word,
-			fg->sp[FG_SRAM_ACT_BATT_CAP].addr_byte, (u8 *)&cc_mah,
+			fg->sp[FG_SRAM_ACT_BATT_CAP].addr_byte, (u8 *)&encoded,
 			fg->sp[FG_SRAM_ACT_BATT_CAP].len, FG_IMA_DEFAULT);
 	if (rc < 0) {
 		pr_err("Error in writing act_batt_cap_bkup, rc=%d\n", rc);
@@ -1054,15 +1106,15 @@ static int fg_save_learned_cap_to_sram(struct fg_dev *fg)
 
 	/* Write to actual capacity register for coulomb counter operation */
 	rc = fg_sram_write(fg, ACT_BATT_CAP_WORD, ACT_BATT_CAP_OFFSET,
-			(u8 *)&cc_mah, fg->sp[FG_SRAM_ACT_BATT_CAP].len,
+			(u8 *)&encoded, fg->sp[FG_SRAM_ACT_BATT_CAP].len,
 			FG_IMA_DEFAULT);
 	if (rc < 0) {
 		pr_err("Error in writing act_batt_cap, rc=%d\n", rc);
 		return rc;
 	}
 
-	fg_dbg(fg, FG_CAP_LEARN, "learned capacity %llduah/%dmah stored\n",
-		chip->cl.learned_cc_uah, cc_mah);
+	fg_dbg(fg, FG_CAP_LEARN, "learned capacity %llduah/%lldmah stored\n",
+		capacity_uah, cc_mah);
 	return 0;
 }
 
@@ -1071,7 +1123,7 @@ static int fg_load_learned_cap_from_sram(struct fg_dev *fg)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
 	int rc, act_cap_mah;
-	int64_t delta_cc_uah, pct_nom_cap_uah;
+	s64 learned_cap, delta_cc_uah, pct_nom_cap_uah;
 
 	rc = fg_get_sram_prop(fg, FG_SRAM_ACT_BATT_CAP, &act_cap_mah);
 	if (rc < 0) {
@@ -1079,14 +1131,13 @@ static int fg_load_learned_cap_from_sram(struct fg_dev *fg)
 		return rc;
 	}
 
-	chip->cl.learned_cc_uah = act_cap_mah * 1000;
+	learned_cap = act_cap_mah * 1000;
 
-	if (chip->cl.learned_cc_uah != chip->cl.nom_cap_uah) {
-		if (chip->cl.learned_cc_uah == 0)
-			chip->cl.learned_cc_uah = chip->cl.nom_cap_uah;
+	if (learned_cap != chip->cl.nom_cap_uah) {
+		if (!learned_cap)
+			learned_cap = chip->cl.nom_cap_uah;
 
-		delta_cc_uah = abs(chip->cl.learned_cc_uah -
-					chip->cl.nom_cap_uah);
+		delta_cc_uah = abs(learned_cap - chip->cl.nom_cap_uah);
 		pct_nom_cap_uah = div64_s64((int64_t)chip->cl.nom_cap_uah *
 				CAPACITY_DELTA_DECIPCT, 1000);
 		/*
@@ -1096,18 +1147,40 @@ static int fg_load_learned_cap_from_sram(struct fg_dev *fg)
 		 */
 		if (chip->cl.nom_cap_uah && delta_cc_uah > pct_nom_cap_uah) {
 			fg_dbg(fg, FG_CAP_LEARN, "learned_cc_uah: %lld is higher than expected, capping it to nominal: %lld\n",
-				chip->cl.learned_cc_uah, chip->cl.nom_cap_uah);
-			chip->cl.learned_cc_uah = chip->cl.nom_cap_uah;
+				learned_cap, chip->cl.nom_cap_uah);
+			learned_cap = chip->cl.nom_cap_uah;
 		}
 
-		rc = fg_save_learned_cap_to_sram(fg);
+		rc = fg_save_learned_cap_to_sram(fg, learned_cap);
 		if (rc < 0)
-			pr_err("Error in saving learned_cc_uah, rc=%d\n", rc);
+			return rc;
 	}
 
+	WRITE_ONCE(chip->cl.learned_cc_uah, learned_cap);
 	fg_dbg(fg, FG_CAP_LEARN, "learned_cc_uah:%lld nom_cap_uah: %lld\n",
-		chip->cl.learned_cc_uah, chip->cl.nom_cap_uah);
+		learned_cap, chip->cl.nom_cap_uah);
 	return 0;
+}
+
+static void fg_init_capacity_learning(struct fg_gen3_chip *chip)
+{
+	struct fg_dev *fg = &chip->fg;
+	u8 buf[2];
+	int rc;
+
+	mutex_lock(&chip->cl.lock);
+	rc = fg_sram_read(fg, NOM_CAP_WORD, NOM_CAP_OFFSET, buf, sizeof(buf),
+			  FG_IMA_DEFAULT);
+	if (rc < 0) {
+		pr_err("Error reading nominal battery capacity, rc=%d\n", rc);
+		goto out;
+	}
+	chip->cl.nom_cap_uah = (buf[0] | buf[1] << 8) * 1000;
+	rc = fg_load_learned_cap_from_sram(fg);
+	if (rc < 0)
+		pr_err("Error in loading capacity learning data, rc=%d\n", rc);
+out:
+	mutex_unlock(&chip->cl.lock);
 }
 
 static bool is_temp_valid_cap_learning(struct fg_dev *fg)
@@ -1132,13 +1205,14 @@ static bool is_temp_valid_cap_learning(struct fg_dev *fg)
 }
 
 #define QNOVO_CL_SKEW_DECIPCT	-30
-static void fg_cap_learning_post_process(struct fg_dev *fg)
+static int fg_cap_learning_post_process(struct fg_dev *fg, bool partial)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
-	int64_t max_inc_val, min_dec_val, old_cap;
+	s64 old_cap = chip->cl.learned_cc_uah;
+	s64 min_cap, max_cap, limit, new_cap;
 	int rc;
 
-	if (is_qnovo_en(fg)) {
+	if (!partial && is_qnovo_en(fg)) {
 		fg_dbg(fg, FG_CAP_LEARN, "applying skew %d on current learnt capacity %lld\n",
 			QNOVO_CL_SKEW_DECIPCT, chip->cl.final_cc_uah);
 		chip->cl.final_cc_uah = chip->cl.final_cc_uah *
@@ -1146,51 +1220,43 @@ static void fg_cap_learning_post_process(struct fg_dev *fg)
 		chip->cl.final_cc_uah = div64_u64(chip->cl.final_cc_uah, 1000);
 	}
 
-	max_inc_val = chip->cl.learned_cc_uah
-			* (1000 + chip->dt.cl_max_cap_inc);
-	max_inc_val = div64_u64(max_inc_val, 1000);
-
-	min_dec_val = chip->cl.learned_cc_uah
-			* (1000 - chip->dt.cl_max_cap_dec);
-	min_dec_val = div64_u64(min_dec_val, 1000);
-
-	old_cap = chip->cl.learned_cc_uah;
-	if (chip->cl.final_cc_uah > max_inc_val)
-		chip->cl.learned_cc_uah = max_inc_val;
-	else if (chip->cl.final_cc_uah < min_dec_val)
-		chip->cl.learned_cc_uah = min_dec_val;
-	else
-		chip->cl.learned_cc_uah =
-			chip->cl.final_cc_uah;
+	max_cap = div_s64(old_cap * (1000 + chip->dt.cl_max_cap_inc), 1000);
+	min_cap = div_s64(old_cap * (1000 - chip->dt.cl_max_cap_dec), 1000);
 
 	if (chip->dt.cl_max_cap_limit) {
-		max_inc_val = (int64_t)chip->cl.nom_cap_uah * (1000 +
-				chip->dt.cl_max_cap_limit);
-		max_inc_val = div64_u64(max_inc_val, 1000);
-		if (chip->cl.final_cc_uah > max_inc_val) {
-			fg_dbg(fg, FG_CAP_LEARN, "learning capacity %lld goes above max limit %lld\n",
-				chip->cl.final_cc_uah, max_inc_val);
-			chip->cl.learned_cc_uah = max_inc_val;
-		}
+		limit = div_s64(chip->cl.nom_cap_uah *
+				(1000 + chip->dt.cl_max_cap_limit), 1000);
+		max_cap = min(max_cap, limit);
 	}
 
 	if (chip->dt.cl_min_cap_limit) {
-		min_dec_val = (int64_t)chip->cl.nom_cap_uah * (1000 -
-				chip->dt.cl_min_cap_limit);
-		min_dec_val = div64_u64(min_dec_val, 1000);
-		if (chip->cl.final_cc_uah < min_dec_val) {
-			fg_dbg(fg, FG_CAP_LEARN, "learning capacity %lld goes below min limit %lld\n",
-				chip->cl.final_cc_uah, min_dec_val);
-			chip->cl.learned_cc_uah = min_dec_val;
-		}
+		limit = div_s64(chip->cl.nom_cap_uah *
+				(1000 - chip->dt.cl_min_cap_limit), 1000);
+		min_cap = max(min_cap, limit);
 	}
 
-	rc = fg_save_learned_cap_to_sram(fg);
-	if (rc < 0)
-		pr_err("Error in saving learned_cc_uah, rc=%d\n", rc);
+	new_cap = chip->cl.final_cc_uah;
+	if (partial) {
+		/* The stored value must respect the limits at mAh precision. */
+		max_cap = div_s64(max_cap, 1000) * 1000;
+		min_cap = div_s64(min_cap + 999, 1000) * 1000;
+		new_cap = DIV_ROUND_CLOSEST_ULL(new_cap, 1000) * 1000;
+	}
+	new_cap = clamp(new_cap, min_cap, max_cap);
+	if (new_cap == old_cap)
+		return 0;
+
+	rc = fg_save_learned_cap_to_sram(fg, new_cap);
+	if (rc < 0) {
+		/* Restore the backup if it was written before the active value failed. */
+		fg_save_learned_cap_to_sram(fg, old_cap);
+		return rc;
+	}
+	WRITE_ONCE(chip->cl.learned_cc_uah, new_cap);
 
 	fg_dbg(fg, FG_CAP_LEARN, "final cc_uah = %lld, learned capacity %lld -> %lld uah\n",
-		chip->cl.final_cc_uah, old_cap, chip->cl.learned_cc_uah);
+		chip->cl.final_cc_uah, old_cap, new_cap);
+	return 0;
 }
 
 static int fg_cap_learning_process_full_data(struct fg_dev *fg)
@@ -1239,6 +1305,15 @@ static int fg_cap_learning_begin(struct fg_dev *fg, u32 batt_soc)
 		return -EINVAL;
 	}
 
+	if (READ_ONCE(chip->saved_design_mah)) {
+		/* Use the hardware counter, which is not re-primed at termination. */
+		rc = fg_get_sram_prop(fg, FG_SRAM_CC_SOC,
+				     &chip->learning_start_cc);
+		if (!rc)
+			chip->learning_start_soc = batt_soc;
+		return rc;
+	}
+
 	chip->cl.init_cc_uah = div64_u64(chip->cl.learned_cc_uah * batt_soc_msb,
 					FULL_SOC_RAW);
 
@@ -1278,7 +1353,7 @@ static int fg_cap_learning_done(struct fg_dev *fg)
 		goto out;
 	}
 
-	fg_cap_learning_post_process(fg);
+	rc = fg_cap_learning_post_process(fg, false);
 out:
 	return rc;
 }
@@ -1291,6 +1366,105 @@ static int fg_protect_voltage_uv(void)
 	return get_client_vote(find_votable("FV"), BATTERY_PROTECT_VOTER);
 }
 
+#define NX595J_CL_MIN_DELTA_SOC	15
+
+static int fg_cap_learning_finish_partial(struct fg_gen3_chip *chip,
+					  u32 batt_soc)
+{
+	struct fg_cap_learning *cl = &chip->cl;
+	s64 expected_cc_delta, cc_delta;
+	u32 soc_delta;
+	int cc_soc, rc;
+
+	if (batt_soc <= chip->learning_start_soc || !cl->nom_cap_uah)
+		return -ERANGE;
+	soc_delta = batt_soc - chip->learning_start_soc;
+	if ((u64)soc_delta * 100 < (u64)NX595J_CL_MIN_DELTA_SOC * BATT_SOC_32BIT)
+		return -ERANGE;
+
+	rc = fg_get_sram_prop(&chip->fg, FG_SRAM_CC_SOC, &cc_soc);
+	if (rc < 0)
+		return rc;
+
+	expected_cc_delta = div_u64((u64)soc_delta * CC_SOC_30BIT, BATT_SOC_32BIT);
+	cc_delta = (s64)cc_soc - chip->learning_start_cc;
+	/* Reject counter resets and implausible changes relative to raw SOC. */
+	if (cc_delta <= 0 || abs(cc_delta - expected_cc_delta) > expected_cc_delta / 2)
+		return -ERANGE;
+
+	/*
+	 * Retain the previous estimate for the unsampled SOC range.
+	 * A reduced-voltage charge can teach the measured interval without
+	 * making its endpoint a new hardware full SOC.
+	 */
+	cl->final_cc_uah = cl->learned_cc_uah +
+		div_s64(cl->learned_cc_uah * (cc_delta - expected_cc_delta),
+			CC_SOC_30BIT);
+	return fg_cap_learning_post_process(&chip->fg, true);
+}
+
+/* Called with cl.lock held. */
+static bool fg_cap_learning_update_partial(struct fg_gen3_chip *chip,
+					   bool input_present, bool protected)
+{
+	struct fg_dev *fg = &chip->fg;
+	struct fg_cap_learning *cl = &chip->cl;
+	union power_supply_propval health;
+	int status = fg->charge_status;
+	bool done = fg->charge_done;
+	bool at_full = done || status == POWER_SUPPLY_STATUS_FULL;
+	bool charging = input_present && !at_full &&
+		(status == POWER_SUPPLY_STATUS_CHARGING ||
+		 status == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	s64 old_cap = cl->learned_cc_uah;
+	u32 batt_soc, cc_soc_sw;
+	int rc;
+
+	if (!READ_ONCE(fg->soc_reporting_ready) || READ_ONCE(fg->fg_restarting) ||
+	    !fg->batt_psy ||
+	    power_supply_get_property(fg->batt_psy, POWER_SUPPLY_PROP_HEALTH,
+				      &health) ||
+	    health.intval != POWER_SUPPLY_HEALTH_GOOD) {
+		cl->active = false;
+		return false;
+	}
+
+	/* Avoid ending a sample on an intermittent pause while plugged in. */
+	if (cl->active && input_present && !at_full)
+		return false;
+	if (!cl->active && !charging && status == fg->prev_charge_status)
+		return false;
+
+	rc = fg_get_sram_prop(fg, FG_SRAM_BATT_SOC, &batt_soc);
+	if (rc < 0) {
+		cl->active = false;
+		return false;
+	}
+
+	if (cl->active) {
+		cl->active = false;
+		rc = fg_cap_learning_finish_partial(chip, batt_soc);
+		if (rc < 0 && rc != -ERANGE)
+			pr_err("Error completing partial capacity learning, rc=%d\n",
+				rc);
+	} else if (charging) {
+		/* The direct charger can run while SMB2 reports a charge pause. */
+		cl->active = fg_cap_learning_begin(fg, batt_soc) == 0;
+		return false;
+	}
+
+	/* At a protected termination, keep the counter on the physical scale. */
+	if (done || status == POWER_SUPPLY_STATUS_DISCHARGING) {
+		cc_soc_sw = done && !protected ? CC_SOC_30BIT :
+			div_u64((u64)batt_soc * CC_SOC_30BIT, BATT_SOC_32BIT);
+		rc = fg_prime_cc_soc_sw(fg, cc_soc_sw);
+		if (rc < 0)
+			pr_err("Error priming CC_SOC_SW, rc=%d\n", rc);
+	}
+
+	return cl->learned_cc_uah != old_cap;
+}
+
 static void fg_cap_learning_update(struct fg_dev *fg)
 {
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
@@ -1298,6 +1472,7 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 	unsigned int batt_soc, batt_soc_msb, cc_soc_sw;
 	bool input_present = is_input_present(fg);
 	bool prime_cc = false;
+	bool changed = false;
 	bool protected = fg_protect_voltage_uv() > 0;
 
 	mutex_lock(&chip->cl.lock);
@@ -1311,7 +1486,13 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 		goto out;
 	}
 
-	/* A charge ending at the lower float voltage cannot teach full capacity. */
+	if (READ_ONCE(chip->saved_design_mah)) {
+		changed = fg_cap_learning_update_partial(chip, input_present,
+							 protected);
+		goto out;
+	}
+
+	/* A reduced-voltage termination cannot teach a full-charge sample. */
 	if (protected && chip->cl.active) {
 		chip->cl.active = false;
 		chip->cl.init_cc_uah = 0;
@@ -1401,6 +1582,8 @@ static void fg_cap_learning_update(struct fg_dev *fg)
 
 out:
 	mutex_unlock(&chip->cl.lock);
+	if (changed)
+		power_supply_changed(fg->fg_psy);
 }
 
 #define KI_COEFF_LOW_DISCHG_DEFAULT	800
@@ -2767,11 +2950,12 @@ static void status_change_work(struct work_struct *work)
 		goto out;
 	}
 
-	rc = power_supply_get_property(fg->batt_psy, POWER_SUPPLY_PROP_STATUS,
-			&prop);
 	rc = fg_config_esr_sw(fg);
 	if (rc < 0)
 		pr_err("Failed to config SW ESR rc=%d\n", rc);
+
+	rc = power_supply_get_property(fg->batt_psy, POWER_SUPPLY_PROP_STATUS,
+				       &prop);
 
 	if (rc < 0) {
 		pr_err("Error in getting charging status, rc=%d\n", rc);
@@ -3014,7 +3198,7 @@ static void profile_load_work(struct work_struct *work)
 				struct fg_dev,
 				profile_load_work.work);
 	struct fg_gen3_chip *chip = container_of(fg, struct fg_gen3_chip, fg);
-	u8 buf[2], val;
+	u8 val;
 	int rc;
 
 	vote(fg->awake_votable, PROFILE_LOAD, true, 0);
@@ -3030,6 +3214,8 @@ static void profile_load_work(struct work_struct *work)
 		fg->profile_load_status = PROFILE_MISSING;
 		pr_warn("profile for batt_id=%dKOhms not found..using OTP, rc:%d\n",
 			fg->batt_id_ohms / 1000, rc);
+		if (READ_ONCE(chip->saved_design_mah))
+			fg_init_capacity_learning(chip);
 		goto out;
 	}
 
@@ -3043,7 +3229,7 @@ static void profile_load_work(struct work_struct *work)
 
 	clear_cycle_counter(fg);
 	mutex_lock(&chip->cl.lock);
-	chip->cl.learned_cc_uah = 0;
+	WRITE_ONCE(chip->cl.learned_cc_uah, 0);
 	chip->cl.active = false;
 	mutex_unlock(&chip->cl.lock);
 
@@ -3086,18 +3272,7 @@ done:
 		pr_err("Error in configuring battery profile params, rc:%d\n",
 			rc);
 
-	rc = fg_sram_read(fg, NOM_CAP_WORD, NOM_CAP_OFFSET, buf, 2,
-			FG_IMA_DEFAULT);
-	if (rc < 0) {
-		pr_err("Error in reading %04x[%d] rc=%d\n", NOM_CAP_WORD,
-			NOM_CAP_OFFSET, rc);
-	} else {
-		chip->cl.nom_cap_uah = (int)(buf[0] | buf[1] << 8) * 1000;
-		rc = fg_load_learned_cap_from_sram(fg);
-		if (rc < 0)
-			pr_err("Error in loading capacity learning data, rc:%d\n",
-				rc);
-	}
+	fg_init_capacity_learning(chip);
 
 	rc = fg_rconn_config(fg);
 	if (rc < 0)
@@ -3806,7 +3981,7 @@ static int fg_psy_get_property(struct power_supply *psy,
 {
 	struct fg_gen3_chip *chip = power_supply_get_drvdata(psy);
 	struct fg_dev *fg = &chip->fg;
-	int protect_uv;
+	int protect_uv, design_mah;
 	int rc = 0;
 
 	switch (psp) {
@@ -3867,8 +4042,11 @@ static int fg_psy_get_property(struct power_supply *psy,
 		rc = fg_get_sram_prop(fg, FG_SRAM_OCV, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		if (fg->profile_load_status == PROFILE_LOADED &&
-		    chip->design_cap_uah)
+		design_mah = READ_ONCE(chip->saved_design_mah);
+		if (design_mah)
+			pval->intval = design_mah * 1000;
+		else if (fg->profile_load_status == PROFILE_LOADED &&
+			 chip->design_cap_uah)
 			pval->intval = chip->design_cap_uah;
 		else
 			pval->intval = chip->cl.nom_cap_uah;
@@ -3908,7 +4086,7 @@ static int fg_psy_get_property(struct power_supply *psy,
 		rc = fg_get_charge_counter_shadow(fg, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		pval->intval = chip->cl.learned_cc_uah;
+		pval->intval = READ_ONCE(chip->cl.learned_cc_uah);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		rc = fg_get_charge_counter(fg, &pval->intval);
@@ -4093,7 +4271,11 @@ static int fg_psy_set_property(struct power_supply *psy,
 		}
 		break;
 
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		return fg_set_design_capacity(chip, pval->intval);
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		if (READ_ONCE(chip->saved_design_mah))
+			return -EOPNOTSUPP;
 		if (chip->cl.active) {
 			pr_warn("Capacity learning active!\n");
 			return 0;
@@ -4102,8 +4284,9 @@ static int fg_psy_set_property(struct power_supply *psy,
 			pr_err("charge_full is out of bounds\n");
 			return -EINVAL;
 		}
-		chip->cl.learned_cc_uah = pval->intval;
-		rc = fg_save_learned_cap_to_sram(fg);
+		rc = fg_save_learned_cap_to_sram(fg, pval->intval);
+		if (!rc)
+			WRITE_ONCE(chip->cl.learned_cc_uah, pval->intval);
 		if (rc < 0)
 			pr_err("Error in saving learned_cc_uah, rc=%d\n", rc);
 		break;
@@ -4153,11 +4336,16 @@ static int fg_psy_set_property(struct power_supply *psy,
 static int fg_property_is_writeable(struct power_supply *psy,
 						enum power_supply_property psp)
 {
+	struct fg_gen3_chip *chip = power_supply_get_drvdata(psy);
+
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		return READ_ONCE(chip->saved_design_mah) != 0;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		return READ_ONCE(chip->saved_design_mah) == 0;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 	case POWER_SUPPLY_PROP_CC_STEP:
 	case POWER_SUPPLY_PROP_CC_STEP_SEL:
-	case POWER_SUPPLY_PROP_CHARGE_FULL:
 	case POWER_SUPPLY_PROP_COLD_TEMP:
 	case POWER_SUPPLY_PROP_COOL_TEMP:
 	case POWER_SUPPLY_PROP_WARM_TEMP:
@@ -4696,6 +4884,11 @@ static irqreturn_t fg_batt_missing_irq_handler(int irq, void *data)
 		fg->profile_load_status = PROFILE_NOT_LOADED;
 		fg->soc_reporting_ready = false;
 		fg->batt_id_ohms = -EINVAL;
+		if (READ_ONCE(chip->saved_design_mah)) {
+			mutex_lock(&chip->cl.lock);
+			chip->cl.active = false;
+			mutex_unlock(&chip->cl.lock);
+		}
 		if (fg_protect_voltage_uv() > 0) {
 			mutex_lock(&fg->charge_full_lock);
 			chip->protected_last_ocv_uv = 0;
@@ -4811,7 +5004,7 @@ static irqreturn_t fg_delta_msoc_irq_handler(int irq, void *data)
 	fg_dbg(fg, FG_IRQ, "irq %d triggered\n", irq);
 	fg_cycle_counter_update(fg);
 
-	if (chip->cl.active)
+	if (READ_ONCE(chip->cl.active))
 		fg_cap_learning_update(fg);
 
 	rc = fg_charge_full_update(fg);
@@ -5640,6 +5833,10 @@ static int fg_gen3_probe(struct platform_device *pdev)
 
 	if (chip->dt.use_esr_sw && !alarmtimer_get_rtcdev())
 		return -EPROBE_DEFER;
+
+	rc = fg_init_design_capacity(chip);
+	if (rc < 0)
+		return rc;
 
 	/* Initialize all work and alarms before any path can call fg_cleanup(). */
 	mutex_init(&fg->bus_lock);
