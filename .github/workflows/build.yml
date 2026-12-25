@@ -32,8 +32,6 @@ jobs:
             kernelsu: false
           - tag: KernelSU
             kernelsu: true
-          - tag: dev
-            kernelsu: true
 
     env:
       ARCH: arm64
@@ -99,13 +97,6 @@ jobs:
             -e KSU -e KSU_TAMPER_SYSCALL_TABLE \
             -e KSU_THRONE_TRACKER_ALWAYS_THREADED -e KSU_ENABLE_FULL_UID_CHECKS
 
-      - name: Enable dev diagnostics
-        if: matrix.tag == 'dev'
-        run: |
-          scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
-            -e SECURITY_SELINUX_DEVELOP -e SECURITY_SELINUX_FORCE_PERMISSIVE \
-            -e NUBIA_NX595J_BOOTLOG --set-val LOG_BUF_SHIFT 20
-
       - name: Configure and build kernel
         env:
           WITH_KERNELSU: ${{ matrix.kernelsu }}
@@ -144,10 +135,6 @@ jobs:
           "$magiskboot" split "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz-dtb"
           test -s kernel
           test -s kernel_dtb
-          if [ "$TAG" = dev ]; then
-            # Each NX595J board revision needs the logger's UFS binding.
-            test "$(grep -aoF 'nubia,nx595j-bootlog' kernel_dtb | wc -l)" -eq 3
-          fi
           cd "$pack"
           "$magiskboot" unpack -h stock.img
           cp split/kernel split/kernel_dtb .

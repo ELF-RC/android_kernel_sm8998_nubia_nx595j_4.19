@@ -279,12 +279,16 @@ static ssize_t power_supply_store_property(struct device *dev,
 	 * Integer values are valid for enums in addition to the text value.
 	 */
 	if (ret < 0) {
-		ret = kstrtoint(buf, 10, &value.intval);
+		long long_val;
+
+		ret = kstrtol(buf, 10, &long_val);
 		if (ret < 0)
 			return ret;
-	} else {
-		value.intval = ret;
+
+		ret = long_val;
 	}
+
+	value.intval = ret;
 
 	ret = power_supply_set_property(psy, psp, &value);
 	if (ret < 0)

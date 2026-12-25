@@ -143,9 +143,6 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 	ssize_t length;
 	int old_value, new_value;
 
-	if (IS_ENABLED(CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE))
-		return count;
-
 	if (count >= PAGE_SIZE)
 		return -ENOMEM;
 

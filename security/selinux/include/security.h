@@ -134,14 +134,12 @@ static inline void selinux_mark_initialized(struct selinux_state *state)
 #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
 static inline bool enforcing_enabled(struct selinux_state *state)
 {
-	return !IS_ENABLED(CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE) &&
-	       READ_ONCE(state->enforcing);
+	return READ_ONCE(state->enforcing);
 }
 
 static inline void enforcing_set(struct selinux_state *state, bool value)
 {
-	if (!IS_ENABLED(CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE))
-		WRITE_ONCE(state->enforcing, value);
+	WRITE_ONCE(state->enforcing, value);
 }
 #else
 static inline bool enforcing_enabled(struct selinux_state *state)
