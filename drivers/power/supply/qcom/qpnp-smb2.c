@@ -176,7 +176,6 @@ struct smb2 {
 	struct mutex		protect_lock;
 	bool			has_protect;
 	bool			protect_pending;
-	int			protect_fv_uv;
 };
 
 static int __debug_mask;
@@ -937,8 +936,8 @@ static int smb2_usb_main_set_prop(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		fv_uv = val->intval;
-		if (chip->protect_fv_uv)
-			fv_uv = min(fv_uv, chip->protect_fv_uv);
+		if (chg->protect_fv_uv)
+			fv_uv = min(fv_uv, chg->protect_fv_uv);
 		rc = smblib_set_charge_param(chg, &chg->param.fv, fv_uv);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
@@ -1144,7 +1143,6 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 		union power_supply_propval *val)
 {
 	struct smb_charger *chg = power_supply_get_drvdata(psy);
-	struct smb2 *chip = container_of(chg, struct smb2, chg);
 	int rc = 0;
 	union power_supply_propval pval = {0, };
 
@@ -1204,8 +1202,8 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		val->intval = get_client_vote(chg->fv_votable,
 				BATT_PROFILE_VOTER);
-		if (chip->protect_fv_uv)
-			val->intval = min(val->intval, chip->protect_fv_uv);
+		if (chg->protect_fv_uv)
+			val->intval = min(val->intval, chg->protect_fv_uv);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_QNOVO_ENABLE:
 		rc = smblib_get_prop_charge_qnovo_enable(chg, val);
@@ -1783,7 +1781,7 @@ static int smb2_init_protect(struct smb2 *chip)
 		return 0;
 
 	/* Round down to the highest PMIC setting within the voltage ceiling. */
-	chip->protect_fv_uv = fv->min_u +
+	chg->protect_fv_uv = fv->min_u +
 		rounddown(NX595J_PROTECT_FV_UV - fv->min_u, fv->step_u);
 	/* 1.35 A leaves margin below 18 W at the board's 12 V input limit. */
 	chg->protect_usb_icl_ua = NX595J_PROTECT_USB_UA;
@@ -1799,7 +1797,7 @@ static int smb2_apply_protect_limits(struct smb2 *chip)
 	if (rc < 0)
 		return rc;
 	rc = vote(chg->fv_votable, BATTERY_PROTECT_VOTER, true,
-		  chip->protect_fv_uv);
+		  chg->protect_fv_uv);
 	if (rc < 0)
 		return rc;
 	rc = vote(chg->usb_icl_votable, BATTERY_PROTECT_VOTER, true,
@@ -1827,7 +1825,7 @@ static int smb2_init_hw(struct smb2 *chip)
 	if (chip->dt.no_battery)
 		chg->fake_capacity = 50;
 
-	if (chip->protect_fv_uv) {
+	if (chg->protect_fv_uv) {
 		rc = vote(chg->chg_disable_votable, DEFAULT_VOTER, true, 0);
 		if (rc < 0)
 			return rc;
@@ -1894,7 +1892,7 @@ static int smb2_init_hw(struct smb2 *chip)
 	smblib_rerun_apsd_if_required(chg);
 
 	/* In protection mode the ICL override will be set below. */
-	if (!chip->protect_fv_uv) {
+	if (!chg->protect_fv_uv) {
 		rc = smblib_icl_override(chg, false);
 		if (rc < 0) {
 			pr_err("Couldn't disable ICL override rc=%d\n", rc);
@@ -1923,7 +1921,7 @@ static int smb2_init_hw(struct smb2 *chip)
 	vote(chg->pd_disallowed_votable_indirect, PD_NOT_SUPPORTED_VOTER,
 			chip->dt.no_pd, 0);
 
-	if (chip->protect_fv_uv) {
+	if (chg->protect_fv_uv) {
 		rc = smb2_apply_protect_limits(chip);
 		if (rc < 0)
 			return rc;
@@ -2890,6 +2888,11 @@ static int smb2_remove(struct platform_device *pdev)
 	struct smb2 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
 
+	if (chg->protect_fv_uv) {
+		smb2_free_interrupts(chg);
+		smblib_cancel_work(chg);
+	}
+
 	power_supply_unregister(chg->batt_psy);
 	power_supply_unregister(chg->usb_psy);
 	power_supply_unregister(chg->usb_port_psy);
@@ -2908,6 +2911,9 @@ static void smb2_shutdown(struct platform_device *pdev)
 
 	/* disable all interrupts */
 	smb2_disable_interrupts(chg);
+
+	if (chg->protect_fv_uv)
+		smblib_cancel_work(chg);
 
 	if (!chg->ufp_only_mode)
 		/* configure power role for UFP */

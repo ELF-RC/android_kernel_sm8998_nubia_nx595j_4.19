@@ -7,6 +7,8 @@
 #define __BATTERY_H
 
 #define BATTERY_PROTECT_VOTER	"BATTERY_PROTECT_VOTER"
+#define NX595J_PROTECT_FULL_WINDOW_UV	30000
+#define NX595J_RECHARGE_HYSTERESIS_UV	60000
 
 struct charger_param {
 	u32 fcc_step_delay_ms;

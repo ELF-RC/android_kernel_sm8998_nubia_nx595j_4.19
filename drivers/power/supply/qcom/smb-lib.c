@@ -1871,6 +1871,30 @@ int smblib_get_prop_batt_capacity(struct smb_charger *chg,
 	return rc;
 }
 
+static int smblib_get_protected_charge_present(struct smb_charger *chg,
+					       union power_supply_propval *val)
+{
+	int rc;
+
+	rc = smblib_get_prop_batt_present(chg, val);
+	if (rc < 0 || !val->intval)
+		return rc;
+
+	return smblib_get_prop_usb_present(chg, val);
+}
+
+static bool smblib_is_protected_full(struct smb_charger *chg)
+{
+	union power_supply_propval prop;
+
+	/* USB input may power the system while charging the battery is disabled. */
+	if (!READ_ONCE(chg->protected_full) ||
+	    get_client_vote_locked(chg->usb_icl_votable, USER_VOTER) == 0)
+		return false;
+
+	return !smblib_get_protected_charge_present(chg, &prop) && prop.intval;
+}
+
 int smblib_get_prop_batt_status(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
@@ -1878,6 +1902,11 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	bool usb_online, dc_online, qnovo_en;
 	u8 stat, pt_en_cmd;
 	int rc;
+
+	if (smblib_is_protected_full(chg)) {
+		val->intval = POWER_SUPPLY_STATUS_FULL;
+		return 0;
+	}
 
 	rc = smblib_get_prop_usb_online(chg, &pval);
 	if (rc < 0) {
@@ -1904,15 +1933,11 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	stat = stat & BATTERY_CHARGER_STATUS_MASK;
 
 	if (!usb_online && !dc_online) {
-		switch (stat) {
-		case TERMINATE_CHARGE:
-		case INHIBIT_CHARGE:
+		if (!chg->protect_fv_uv &&
+		    (stat == TERMINATE_CHARGE || stat == INHIBIT_CHARGE))
 			val->intval = POWER_SUPPLY_STATUS_FULL;
-			break;
-		default:
+		else
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-			break;
-		}
 		return rc;
 	}
 
@@ -1926,7 +1951,8 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 		break;
 	case TERMINATE_CHARGE:
 	case INHIBIT_CHARGE:
-		val->intval = POWER_SUPPLY_STATUS_FULL;
+		val->intval = chg->protect_fv_uv ?
+			POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_FULL;
 		break;
 	case DISABLE_CHARGE:
 		val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -2092,6 +2118,11 @@ int smblib_get_prop_batt_charge_done(struct smb_charger *chg,
 {
 	int rc;
 	u8 stat;
+
+	if (chg->protect_fv_uv) {
+		val->intval = smblib_is_protected_full(chg);
+		return 0;
+	}
 
 	rc = smblib_read(chg, BATTERY_CHARGER_STATUS_1_REG, &stat);
 	if (rc < 0) {
@@ -3490,8 +3521,12 @@ static int smblib_recover_from_soft_jeita(struct smb_charger *chg)
 						rc);
 			return rc;
 		}
-		rc = smblib_write(chg, CHARGING_ENABLE_CMD_REG,
-						CHARGING_ENABLE_CMD_BIT);
+		/* Do not bypass the protected full hold or other disable votes. */
+		if (chg->protect_fv_uv)
+			rc = rerun_election(chg->chg_disable_votable);
+		else
+			rc = smblib_write(chg, CHARGING_ENABLE_CMD_REG,
+					  CHARGING_ENABLE_CMD_BIT);
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't enable charging rc=%d\n",
 						rc);
@@ -3675,6 +3710,129 @@ irqreturn_t smblib_handle_otg_overcurrent(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+#define NX595J_RECHARGE_CHECK_MS		30000
+
+static int smblib_get_protected_ocv(struct smb_charger *chg,
+				    union power_supply_propval *prop)
+{
+	int rc;
+
+	rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_SOC_REPORTING_READY,
+				     prop);
+	if (rc < 0)
+		return rc;
+	if (!prop->intval)
+		return -EAGAIN;
+
+	prop->intval = 0;
+	rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_VOLTAGE_OCV, prop);
+	if (!rc && prop->intval <= 0)
+		return -ENODATA;
+
+	return rc;
+}
+
+/* Serialize the charger vote and the reported full state with chg->lock. */
+static int smblib_set_protected_full_locked(struct smb_charger *chg, bool full)
+{
+	int rc;
+
+	if (chg->protected_full == full)
+		return 0;
+
+	rc = vote(chg->chg_disable_votable, BATTERY_PROTECT_VOTER, full, 0);
+	if (rc < 0) {
+		/* A failed callback still changes the vote in the voter core. */
+		if (vote(chg->chg_disable_votable,
+			 BATTERY_PROTECT_VOTER, !full, 0) < 0)
+			smblib_err(chg, "Couldn't restore the charge enable vote\n");
+		return rc;
+	}
+
+	WRITE_ONCE(chg->protected_full, full);
+	return 0;
+}
+
+static int smblib_clear_protected_full_locked(struct smb_charger *chg)
+{
+	int rc;
+
+	if (!chg->protected_full)
+		return 0;
+
+	rc = smblib_set_protected_full_locked(chg, false);
+	if (rc < 0)
+		return rc;
+
+	cancel_delayed_work(&chg->protect_recharge_work);
+	power_supply_changed(chg->batt_psy);
+	if (chg->bms_psy)
+		power_supply_changed(chg->bms_psy);
+	return 0;
+}
+
+static void smblib_check_protected_full(struct smb_charger *chg, u8 stat)
+{
+	union power_supply_propval prop;
+
+	stat &= BATTERY_CHARGER_STATUS_MASK;
+	if (!chg->protect_fv_uv ||
+	    (stat != TERMINATE_CHARGE && stat != INHIBIT_CHARGE))
+		return;
+
+	mutex_lock(&chg->lock);
+	if (chg->protected_full ||
+	    chg->pd_hard_reset ||
+	    get_effective_result(chg->chg_disable_votable) ||
+	    get_effective_result(chg->usb_icl_votable) == 0 ||
+	    get_effective_result(chg->fv_votable) != chg->protect_fv_uv ||
+	    smblib_get_protected_charge_present(chg, &prop) || !prop.intval ||
+	    smblib_get_prop_batt_health(chg, &prop) ||
+	    prop.intval != POWER_SUPPLY_HEALTH_GOOD ||
+	    smblib_get_protected_ocv(chg, &prop) ||
+	    prop.intval < chg->protect_fv_uv - NX595J_PROTECT_FULL_WINDOW_UV)
+		goto unlock;
+
+	/* Keep the PMIC from immediately restarting after reaching full. */
+	if (smblib_set_protected_full_locked(chg, true))
+		goto unlock;
+	schedule_delayed_work(&chg->protect_recharge_work,
+			      msecs_to_jiffies(NX595J_RECHARGE_CHECK_MS));
+	if (chg->bms_psy)
+		power_supply_changed(chg->bms_psy);
+unlock:
+	mutex_unlock(&chg->lock);
+}
+
+static void smblib_protect_recharge_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(to_delayed_work(work),
+					struct smb_charger, protect_recharge_work);
+	union power_supply_propval prop;
+
+	mutex_lock(&chg->lock);
+	if (!chg->protected_full)
+		goto unlock;
+
+	if (chg->pd_hard_reset ||
+	    smblib_get_protected_charge_present(chg, &prop))
+		goto retry;
+
+	if (prop.intval &&
+	    (smblib_get_protected_ocv(chg, &prop) ||
+	     prop.intval > chg->protect_fv_uv - NX595J_RECHARGE_HYSTERESIS_UV))
+		goto retry;
+
+	/* Release only our vote so thermal and user limits still apply. */
+	if (!smblib_clear_protected_full_locked(chg))
+		goto unlock;
+retry:
+	schedule_delayed_work(&chg->protect_recharge_work,
+			      msecs_to_jiffies(NX595J_RECHARGE_CHECK_MS));
+unlock:
+	mutex_unlock(&chg->lock);
+}
+
 irqreturn_t smblib_handle_chg_state_change(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
@@ -3691,7 +3849,7 @@ irqreturn_t smblib_handle_chg_state_change(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	stat = stat & BATTERY_CHARGER_STATUS_MASK;
+	smblib_check_protected_full(chg, stat);
 	power_supply_changed(chg->batt_psy);
 	return IRQ_HANDLED;
 }
@@ -3718,8 +3876,16 @@ irqreturn_t smblib_handle_batt_psy_changed(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
 	struct smb_charger *chg = irq_data->parent_data;
+	union power_supply_propval prop;
 
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: %s\n", irq_data->name);
+
+	if (READ_ONCE(chg->protected_full)) {
+		mutex_lock(&chg->lock);
+		if (!smblib_get_prop_batt_present(chg, &prop) && !prop.intval)
+			smblib_clear_protected_full_locked(chg);
+		mutex_unlock(&chg->lock);
+	}
 	power_supply_changed(chg->batt_psy);
 	return IRQ_HANDLED;
 }
@@ -3907,6 +4073,8 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 			chg->fake_usb_insertion = false;
 			return;
 		}
+
+		smblib_clear_protected_full_locked(chg);
 
 		if (chg->wa_flags & BOOST_BACK_WA) {
 			data = chg->irq_info[SWITCH_POWER_OK_IRQ].irq_data;
@@ -5075,11 +5243,16 @@ static void bms_update_work(struct work_struct *work)
 {
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 						bms_update_work);
+	u8 stat;
 
 	smblib_suspend_on_debug_battery(chg);
 
-	if (chg->batt_psy)
+	if (chg->batt_psy) {
+		if (chg->protect_fv_uv && !READ_ONCE(chg->protected_full) &&
+		    !smblib_read(chg, BATTERY_CHARGER_STATUS_1_REG, &stat))
+			smblib_check_protected_full(chg, stat);
 		power_supply_changed(chg->batt_psy);
+	}
 }
 
 static void pl_update_work(struct work_struct *work)
@@ -5662,6 +5835,7 @@ int smblib_init(struct smb_charger *chg)
 	INIT_WORK(&chg->legacy_detection_work, smblib_legacy_detection_work);
 	INIT_DELAYED_WORK(&chg->uusb_otg_work, smblib_uusb_otg_work);
 	INIT_DELAYED_WORK(&chg->bb_removal_work, smblib_bb_removal_work);
+	INIT_DELAYED_WORK(&chg->protect_recharge_work, smblib_protect_recharge_work);
 	chg->fake_capacity = -EINVAL;
 	chg->fake_input_current_limited = -EINVAL;
 	chg->fake_batt_status = -EINVAL;
@@ -5745,6 +5919,13 @@ void smblib_cancel_work(struct smb_charger *chg)
 	cancel_work_sync(&chg->legacy_detection_work);
 	cancel_delayed_work_sync(&chg->uusb_otg_work);
 	cancel_delayed_work_sync(&chg->bb_removal_work);
+	if (chg->protect_fv_uv) {
+		cancel_delayed_work_sync(&chg->protect_recharge_work);
+		mutex_lock(&chg->lock);
+		if (smblib_set_protected_full_locked(chg, false))
+			smblib_err(chg, "Couldn't clear the protected full vote\n");
+		mutex_unlock(&chg->lock);
+	}
 }
 
 int smblib_deinit(struct smb_charger *chg)

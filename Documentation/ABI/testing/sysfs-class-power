@@ -603,6 +603,9 @@ Description:
 		the protected limit. battery/capacity and bms/capacity use the
 		same protected scale. voltage_now and the raw BMS readings
 		are unchanged.
+		After a protected charge completes, charging stays off until
+		the estimated open-circuit voltage falls 60000 microvolts
+		below the protected limit or the charger is disconnected.
 		Access: Read; Write (root)
 
 What:		/sys/class/power_supply/battery/charge_full_design

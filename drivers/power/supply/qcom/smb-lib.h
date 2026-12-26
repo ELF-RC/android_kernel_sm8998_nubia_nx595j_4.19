@@ -315,6 +315,7 @@ struct smb_charger {
 	struct work_struct	legacy_detection_work;
 	struct delayed_work	uusb_otg_work;
 	struct delayed_work	bb_removal_work;
+	struct delayed_work	protect_recharge_work;
 
 	/* cached status */
 	int			voltage_min_uv;
@@ -380,6 +381,8 @@ struct smb_charger {
 	int			batt_profile_fcc_ua;
 	int			batt_profile_fv_uv;
 	int			protect_usb_icl_ua;
+	int			protect_fv_uv;
+	bool			protected_full;
 
 	/* qnovo */
 	int			usb_icl_delta_ua;

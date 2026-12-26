@@ -718,17 +718,28 @@ static bool is_debug_batt_id(struct fg_dev *fg)
 #define DEBUG_BATT_SOC	67
 #define BATT_MISS_SOC	50
 #define EMPTY_SOC	0
-#define NX595J_RECHARGE_HYSTERESIS_UV	60000
 
 static void fg_map_protected_capacity(struct fg_gen3_chip *chip, int protect_uv,
 				      int *soc)
 {
 	struct fg_dev *fg = &chip->fg;
+	union power_supply_propval done;
 	int profile_uv = fg->bp.float_volt_uv;
 	int ocv_uv = 0;
 	int start_uv, full_ocv_uv, span_uv, progress_uv;
 
-	if (*soc <= 0 || profile_uv <= protect_uv)
+	if (*soc <= 0)
+		return;
+
+	/* The charger holds a verified full battery until it needs a top-up. */
+	if (fg->batt_psy &&
+	    !power_supply_get_property(fg->batt_psy, POWER_SUPPLY_PROP_CHARGE_DONE,
+				       &done) && done.intval) {
+		*soc = FULL_CAPACITY;
+		return;
+	}
+
+	if (profile_uv <= protect_uv)
 		return;
 
 	/* Use the same relaxed-voltage estimate on and off the charger. */
@@ -1775,7 +1786,7 @@ static void fg_record_protected_full(struct fg_gen3_chip *chip, int protect_uv)
 		return;
 
 	if (fg_get_sram_prop(fg, FG_SRAM_OCV, &ocv_uv) < 0 ||
-	    ocv_uv < protect_uv - NX595J_RECHARGE_HYSTERESIS_UV)
+	    ocv_uv < protect_uv - NX595J_PROTECT_FULL_WINDOW_UV)
 		return;
 
 	/* Capture the relaxed 100% point once at normal charge termination. */
@@ -3284,6 +3295,8 @@ done:
 	fg_dbg(fg, FG_STATUS, "profile loaded successfully");
 out:
 	fg->soc_reporting_ready = true;
+	if (fg->fg_psy && fg_protect_voltage_uv() > 0)
+		power_supply_changed(fg->fg_psy);
 	vote(fg->awake_votable, ESR_FCC_VOTER, true, 0);
 	schedule_delayed_work(&chip->pl_enable_work, msecs_to_jiffies(5000));
 	vote(fg->awake_votable, PROFILE_LOAD, false, 0);
