@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       localversion_name:
-        description: Kernel Local Version Name
-        required: true
-        default: ci
+        description: Optional kernel version suffix (without the leading hyphen)
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
 
     env:
       ARCH: arm64
-      LOCALVERSION_NAME: ${{ inputs.localversion_name || 'ci' }}
+      LOCALVERSION_NAME: ${{ inputs.localversion_name }}
       TAG: ${{ matrix.tag }}
       DEFCONFIG: vendor/nx595j_defconfig
       TOOLS: ${{ github.workspace }}/tooltmp
@@ -107,7 +107,7 @@ jobs:
             AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump
             READELF=llvm-readelf OBJSIZE=llvm-size STRIP=llvm-strip
             HOSTCC=clang HOSTCXX=clang++ LLVM_IAS=1
-            LOCALVERSION="-$LOCALVERSION_NAME"
+            LOCALVERSION="${LOCALVERSION_NAME:+-$LOCALVERSION_NAME}"
           )
           make "${build_args[@]}" "$DEFCONFIG"
           if [ "$WITH_KERNELSU" = true ]; then
@@ -140,7 +140,7 @@ jobs:
           cp split/kernel split/kernel_dtb .
           "$magiskboot" repack stock.img boot-unsigned.img
 
-          image_name="bootimg-$LOCALVERSION_NAME-$TAG-$(date -u +%Y%m%d).img"
+          image_name="bootimg${LOCALVERSION_NAME:+-$LOCALVERSION_NAME}-$TAG-$(date -u +%Y%m%d).img"
           signer="$GITHUB_WORKSPACE/.github/tools/boot_signer-linux-amd64"
           "$signer" /boot boot-unsigned.img "$GITHUB_WORKSPACE/$image_name"
           "$signer" -verify "$GITHUB_WORKSPACE/$image_name"
